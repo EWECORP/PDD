@@ -67,6 +67,13 @@ def _publish_diagnostics(result: dict, environment: str, logger) -> None:
             offset + 1, offset + len(chunk), len(gaps),
             json.dumps(chunk, ensure_ascii=False, separators=(",", ":")),
         )
+    directed = result["active_directed_pairs"]
+    for offset in range(0, len(directed), 50):
+        logger.warning(
+            "Necesidades dirigidas activas sobre pares Inventory excluidos %s-%s/%s: %s",
+            offset + 1, offset + len(directed[offset:offset + 50]), len(directed),
+            json.dumps(directed[offset:offset + 50], ensure_ascii=False, separators=(",", ":")),
+        )
     resource = {"prefect.resource.id": f"pdd.inventory.{environment.lower()}"}
     events = []
     if result["added_pairs"] or result["removed_pairs"]:

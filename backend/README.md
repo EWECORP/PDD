@@ -199,13 +199,14 @@ Desde 0.20.7, `PDD_INVENTORY_COVERAGE_PRECHECK` (TEST) y
 `PDD_INVENTORY_COVERAGE_PRECHECK_PROD` (PROD) verifican a las 17:00 ART el
 scope activo y la membresía viva candidata contra Inventory. Publican un
 artefacto y eventos Prefect con los pares faltantes o inactivos. El flujo diario
-repite la verificación antes de calcular PDVB. Una corrida puede omitir como
-máximo el menor entre 100 pares y 0,5% del scope; los pares omitidos quedan en
-la auditoría de `DAILY_DECAS` y no generan deuda automática ni backlog. Las
-necesidades dirigidas activas sobre un par incompleto siguen bloqueando. Los
-límites pueden reducirse con `PDD_INVENTORY_MAX_EXCLUDED_PAIRS` y
-`PDD_INVENTORY_MAX_EXCLUDED_PERCENT`; cero exige cobertura total. Ver
-[`16_preflight_inventory_y_continuidad_20261029.md`](../documentacion/16_preflight_inventory_y_continuidad_20261029.md)
+repite la verificación antes de calcular PDVB. Desde 0.20.15, una corrida
+puede omitir hasta 1.000 pares incompletos; el par 1.001 bloquea. Los pares
+omitidos quedan en la auditoría de `DAILY_DECAS` y no generan deuda ni backlog.
+Las necesidades dirigidas activas sobre esos pares permanecen vigentes en su
+tabla origen, pero se excluyen del backlog y se informan en su resumen.
+`PDD_INVENTORY_MAX_EXCLUDED_PAIRS` permite reducir el límite; la variable
+porcentual anterior se ignora. Cero exige cobertura total. Ver
+[`26_continuidad_inventory_1000_20261129.md`](../documentacion/26_continuidad_inventory_1000_20261129.md)
 para el procedimiento de operación, alertas y corrección.
 
 El paquete 0.20.9 incorpora `tools/deploy_backend.sh`, que permite repetir el

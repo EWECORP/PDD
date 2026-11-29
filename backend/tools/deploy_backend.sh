@@ -90,6 +90,29 @@ check_version() {
   }
 }
 
+check_inventory_policy() {
+  local path=$1
+  run_as_worker env PDD_ENV_PATH="$ENV_FILE" \
+    PDD_OPERATIONAL_TARGET_ENV="$ENVIRONMENT" PYTHONPATH="$path" \
+    "$PYTHON" - <<'PY'
+import os
+from pdd_backend.config import Settings
+from pdd_backend.jobs.inventory_coverage import InventoryGapPolicy
+
+Settings.from_env()
+effective = InventoryGapPolicy.from_env().max_pairs
+expected = InventoryGapPolicy().max_pairs
+print(f"INVENTORY_EXCLUSION_LIMIT effective={effective} expected={expected}")
+if os.getenv("PDD_INVENTORY_MAX_EXCLUDED_PERCENT") is not None:
+    print("PDD_INVENTORY_MAX_EXCLUDED_PERCENT is obsolete and ignored")
+if effective != expected:
+    raise SystemExit(
+        "Inventory exclusion override differs from the release policy; "
+        "update PDD_INVENTORY_MAX_EXCLUDED_PAIRS before deploying"
+    )
+PY
+}
+
 stage() {
   require_runtime
   [[ -f $ZIP && -f $SHA ]] || { echo "Copy $ZIP and $SHA to /tmp" >&2; exit 1; }
@@ -128,6 +151,7 @@ PY
   find "$NEXT" -type f -name '*.sh' -exec chmod 0755 {} +
   cd "$NEXT"
   check_version "$NEXT"
+  check_inventory_policy "$NEXT"
   if [[ $ENVIRONMENT == PROD ]]; then
     (
       test_env=$(mktemp /tmp/pdd-prod-test-env.XXXXXX)
@@ -228,6 +252,7 @@ deploy() {
 status() {
   require_runtime
   check_version "$BACKEND"
+  check_inventory_policy "$BACKEND"
   systemctl status "$SERVICE" --no-pager -l
   run_as_worker env PDD_ENV_PATH="$ENV_FILE" \
     PDD_OPERATIONAL_TARGET_ENV="$ENVIRONMENT" PREFECT_API_URL="$API_URL" \

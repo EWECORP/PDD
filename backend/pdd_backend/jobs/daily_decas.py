@@ -1035,34 +1035,6 @@ def run_daily_decas(
             (row["codigo_articulo"], row["sucursal"])
             for row in planning_parameters.excluded_pairs
         }
-        if excluded_inventory_keys:
-            directed_on_excluded = target.execute(
-                text(
-                    """WITH excluded AS (
-                           SELECT * FROM jsonb_to_recordset(CAST(:pairs AS jsonb))
-                             AS x(codigo_articulo bigint,sucursal integer)
-                       )
-                       SELECT count(*)
-                       FROM excluded x
-                       JOIN stock_management.pdd_directed_need_line l
-                         ON l.codigo_articulo=x.codigo_articulo
-                        AND l.sucursal=x.sucursal
-                       JOIN stock_management.pdd_directed_need d
-                         ON d.directed_need_id=l.directed_need_id
-                       WHERE d.status='ACTIVE' AND d.valid_from<=:business_date
-                         AND (d.valid_to IS NULL OR d.valid_to>=:business_date)
-                         AND l.open_quantity>0"""
-                ),
-                {
-                    "pairs": _json(planning_parameters.excluded_pairs),
-                    "business_date": business_date,
-                },
-            ).scalar_one()
-            if directed_on_excluded:
-                raise RuntimeError(
-                    "Hay necesidades dirigidas E/C/A activas sobre pares "
-                    f"sin parametro Inventory: {directed_on_excluded}"
-                )
 
         pdvb_header = target.execute(
             text(
@@ -1241,7 +1213,6 @@ def run_daily_decas(
             "excluded_inventory_pairs": list(planning_parameters.excluded_pairs),
             "inventory_gap_policy": {
                 "max_pairs": gap_policy.max_pairs,
-                "max_percent": str(gap_policy.max_percent),
                 "allowed_pairs": gap_policy.allowed(len(source_branches)),
             },
             "assumptions": [

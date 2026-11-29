@@ -360,6 +360,12 @@ def _run_operational_daily_flow(
             "y el resumen de DAILY_DECAS",
             inventory_coverage["gap_count"],
         )
+    if inventory_coverage["active_directed_pairs"]:
+        logger.warning(
+            "Hay %s pares Inventory excluidos con necesidades dirigidas activas; "
+            "quedaran fuera del backlog y se auditaran como excluidos",
+            len(inventory_coverage["active_directed_pairs"]),
+        )
 
     run_ids = {
         stage: str(
@@ -426,6 +432,12 @@ def _run_operational_daily_flow(
         run_ids["BACKLOG"],
         wait_for=[daily_decas],
     )
+    if backlog.get("excluded_directed_count"):
+        logger.warning(
+            "Backlog omitio %s lineas dirigidas sin contexto de planificacion; "
+            "ver resumen excluded_directed_lines",
+            backlog["excluded_directed_count"],
+        )
 
     logger.info(
         "Pipeline diario completado: fecha=%s, fecha_stock=%s, PDVB=%s, DAILY_DECAS=%s, "

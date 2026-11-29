@@ -22,30 +22,20 @@ from .daily_decas import _read_inventory_parameters
 
 @dataclass(frozen=True)
 class InventoryGapPolicy:
-    max_pairs: int = 100
-    max_percent: Decimal = Decimal("0.5")
+    max_pairs: int = 1_000
 
     @classmethod
     def from_env(cls) -> "InventoryGapPolicy":
         try:
-            max_pairs = int(os.getenv("PDD_INVENTORY_MAX_EXCLUDED_PAIRS", "100"))
-            max_percent = Decimal(
-                os.getenv("PDD_INVENTORY_MAX_EXCLUDED_PERCENT", "0.5")
-            )
-        except (ValueError, InvalidOperation) as exc:
+            max_pairs = int(os.getenv("PDD_INVENTORY_MAX_EXCLUDED_PAIRS", "1000"))
+        except ValueError as exc:
             raise ValueError("Limite de exclusiones Inventory invalido") from exc
-        if (
-            not max_percent.is_finite()
-            or not 0 <= max_pairs <= 100
-            or not 0 <= max_percent <= Decimal("0.5")
-        ):
-            raise ValueError(
-                "El limite Inventory no puede superar 100 pares ni 0.5 por ciento"
-            )
-        return cls(max_pairs, max_percent)
+        if not 0 <= max_pairs <= 1_000:
+            raise ValueError("El limite Inventory no puede superar 1000 pares")
+        return cls(max_pairs)
 
     def allowed(self, scope_pairs: int) -> int:
-        return min(self.max_pairs, int(scope_pairs * self.max_percent / 100))
+        return min(self.max_pairs, scope_pairs)
 
 
 def inventory_issue(row: Mapping[str, Any]) -> str | None:
@@ -116,7 +106,6 @@ def assess_inventory_coverage(
         "gap_count": len(gaps),
         "allowed_gap_count": allowed,
         "max_excluded_pairs": policy.max_pairs,
-        "max_excluded_percent": str(policy.max_percent),
         "reason_counts": dict(sorted(Counter(g["reason"] for g in gaps).items())),
         "coverage_checksum": digest.hexdigest(),
         "gaps": gaps,
@@ -181,8 +170,6 @@ def inspect_inventory_coverage(
             if business_date is not None else []
         )
         result["active_directed_pairs"] = directed
-        if directed:
-            result["status"] = "BLOCKED"
     return {"scope_version_uuid": str(scope_version_uuid), **result}
 
 
@@ -259,8 +246,6 @@ def inspect_candidate_inventory_coverage(
         )
         directed = _directed_gaps(target, result["gaps"], business_date)
         result["active_directed_pairs"] = directed
-        if directed:
-            result["status"] = "BLOCKED"
     return {
         **result,
         "added_pairs": added_pairs,

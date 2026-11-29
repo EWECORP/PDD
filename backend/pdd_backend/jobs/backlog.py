@@ -310,7 +310,16 @@ def _read_excluded_directed(
     rows = connection.execute(
         text(
             """
-            WITH pair_context AS (
+            WITH excluded_inventory AS (
+                SELECT (item->>'codigo_articulo')::bigint AS codigo_articulo,
+                       (item->>'sucursal')::integer AS sucursal
+                FROM stock_management.pdd_calculation_run run
+                CROSS JOIN LATERAL jsonb_array_elements(
+                    coalesce(run.summary->'excluded_inventory_pairs', '[]'::jsonb)
+                ) item
+                WHERE run.calculation_run_id=:daily_run_id
+            ),
+            pair_context AS (
                 SELECT DISTINCT n.sucursal,n.codigo_articulo
                 FROM stock_management.pdd_need_snapshot n
                 JOIN stock_management.pdd_branch_stock_position b
@@ -324,6 +333,7 @@ def _read_excluded_directed(
                    d.need_type::text AS need_type,d.business_reference,
                    l.sucursal,l.codigo_articulo,l.open_quantity,
                    CASE
+                     WHEN i.codigo_articulo IS NOT NULL THEN 'INVENTORY_INCOMPLETE'
                      WHEN b.branch_stock_position_id IS NULL THEN 'OUT_OF_SCOPE'
                      WHEN b.calculation_status='BLOCKED' THEN 'DAILY_DECAS_BLOCKED'
                      ELSE 'PAIR_CONTEXT_MISSING'
@@ -336,6 +346,8 @@ def _read_excluded_directed(
              AND b.sucursal=l.sucursal AND b.codigo_articulo=l.codigo_articulo
             LEFT JOIN pair_context c
               ON c.sucursal=l.sucursal AND c.codigo_articulo=l.codigo_articulo
+            LEFT JOIN excluded_inventory i
+              ON i.sucursal=l.sucursal AND i.codigo_articulo=l.codigo_articulo
             WHERE d.status='ACTIVE' AND d.valid_from<=:business_date
               AND (d.valid_to IS NULL OR d.valid_to>=:business_date)
               AND l.open_quantity>0

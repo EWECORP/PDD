@@ -1,7 +1,7 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from uuid import UUID
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -12,6 +12,7 @@ from pdd_backend.jobs.daily_decas import (
 from pdd_backend.jobs.inventory_coverage import (
     InventoryGapPolicy,
     assess_inventory_coverage,
+    inspect_inventory_coverage,
     inventory_issue,
 )
 from pdd_backend.jobs.daily_pipeline import pipeline_stage_revision
@@ -36,17 +37,18 @@ def _parameter(article: int, *, active: bool | None = True) -> dict:
     }
 
 
-def test_policy_enforces_both_authorized_limits(monkeypatch) -> None:
+def test_policy_excludes_up_to_1000_pairs_without_old_percent_cap(monkeypatch) -> None:
     policy = InventoryGapPolicy()
-    assert policy.allowed(44_886) == 100
-    assert policy.allowed(1_000) == 5
-    monkeypatch.setenv("PDD_INVENTORY_MAX_EXCLUDED_PAIRS", "101")
+    assert policy.allowed(44_886) == 1_000
+    assert policy.allowed(1_000) == 1_000
+    monkeypatch.setenv("PDD_INVENTORY_MAX_EXCLUDED_PAIRS", "1001")
     with pytest.raises(ValueError, match="no puede superar"):
         InventoryGapPolicy.from_env()
+    monkeypatch.setenv("PDD_INVENTORY_MAX_EXCLUDED_PAIRS", "1000")
+    monkeypatch.setenv("PDD_INVENTORY_MAX_EXCLUDED_PERCENT", "0.5")
+    assert InventoryGapPolicy.from_env().allowed(44_886) == 1_000
     monkeypatch.setenv("PDD_INVENTORY_MAX_EXCLUDED_PAIRS", "10")
-    monkeypatch.setenv("PDD_INVENTORY_MAX_EXCLUDED_PERCENT", "0.6")
-    with pytest.raises(ValueError, match="no puede superar"):
-        InventoryGapPolicy.from_env()
+    assert InventoryGapPolicy.from_env().allowed(44_886) == 10
 
 
 def test_coverage_distinguishes_missing_and_inactive() -> None:
@@ -58,12 +60,70 @@ def test_coverage_distinguishes_missing_and_inactive() -> None:
     rows = [_parameter(100), missing, inactive]
     assert inventory_issue(missing) == "REPLENISHMENT_MISSING"
     assert inventory_issue(inactive) == "REPLENISHMENT_INACTIVE"
-    report = assess_inventory_coverage(rows, InventoryGapPolicy(2, Decimal("100")))
+    report = assess_inventory_coverage(rows, InventoryGapPolicy())
     assert report["status"] == "WARNING_CONTINUE"
     assert report["reason_counts"] == {
         "REPLENISHMENT_INACTIVE": 1, "REPLENISHMENT_MISSING": 1,
     }
+    assert assess_inventory_coverage(rows, InventoryGapPolicy(1))["status"] == "BLOCKED"
+
+
+def test_coverage_blocks_only_above_1000_incomplete_pairs() -> None:
+    rows = [_parameter(1)]
+    for article in range(2, 1_003):
+        missing = _parameter(article)
+        missing["inventory_replenishment_id"] = None
+        rows.append(missing)
+    assert assess_inventory_coverage(rows[:-1], InventoryGapPolicy())["status"] == "WARNING_CONTINUE"
     assert assess_inventory_coverage(rows, InventoryGapPolicy())["status"] == "BLOCKED"
+
+
+def test_daily_snapshot_excludes_1000_pairs_and_rejects_1001() -> None:
+    stock = [
+        {"codigo_articulo": article, "sucursal": 1}
+        for article in range(1, 1_003)
+    ]
+    parameters = [_parameter(1)]
+    for article in range(2, 1_003):
+        missing = _parameter(article)
+        missing["inventory_replenishment_id"] = None
+        parameters.append(missing)
+    snapshot = apply_inventory_parameters(
+        stock[:-1], parameters[:-1], max_excluded_pairs=1_000,
+    )
+    assert snapshot.row_count == 1
+    assert len(snapshot.excluded_pairs) == 1_000
+    with pytest.raises(RuntimeError, match="1001 > 1000"):
+        apply_inventory_parameters(stock, parameters, max_excluded_pairs=1_000)
+
+
+def test_directed_need_on_excluded_pair_is_reported_without_blocking(monkeypatch) -> None:
+    from pdd_backend.jobs import inventory_coverage as job
+
+    source_engine = MagicMock()
+    source = source_engine.connect.return_value.__enter__.return_value
+    source.execute.return_value.mappings.return_value = [
+        {"codigo_articulo": 100, "sucursal": 1},
+        {"codigo_articulo": 101, "sucursal": 1},
+    ]
+    target_engine = MagicMock()
+    missing = _parameter(101)
+    missing["inventory_replenishment_id"] = None
+    monkeypatch.setattr(job, "_read_inventory_parameters", lambda *_args: [_parameter(100), missing])
+    monkeypatch.setattr(
+        job, "_directed_gaps",
+        lambda *_args: [{"codigo_articulo": 101, "sucursal": 1}],
+    )
+
+    report = inspect_inventory_coverage(
+        source_engine, target_engine, UUID(int=10),
+        InventoryGapPolicy(), date(2026, 11, 29),
+    )
+    assert report["status"] == "WARNING_CONTINUE"
+    assert report["gap_count"] == 1
+    assert report["active_directed_pairs"] == [
+        {"codigo_articulo": 101, "sucursal": 1}
+    ]
 
 
 def test_daily_snapshot_records_excluded_pair_and_keeps_valid_policy() -> None:

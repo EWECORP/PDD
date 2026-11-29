@@ -282,7 +282,7 @@ def test_master_deployment_waits_for_the_audited_source_window() -> None:
     )
     assert deployment["schedules"] == [
         {
-            "cron": "15 22 * * *",
+            "cron": "35 23 * * *",
             "timezone": "America/Argentina/Buenos_Aires",
             "slug": "pdd-operational-daily-2115-art",
             "active": True,
