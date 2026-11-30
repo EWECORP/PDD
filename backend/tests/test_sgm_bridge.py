@@ -1,0 +1,270 @@
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+from uuid import UUID
+
+import yaml
+
+from pdd_backend.jobs import sgm_bridge
+
+
+def _line(*, quantity: str = "48", factor: str = "6", uom: str = "UNIT") -> sgm_bridge.BridgeLine:
+    return sgm_bridge.BridgeLine(
+        environment="TEST",
+        import_uuid=UUID("11111111-1111-4111-8111-111111111111"),
+        line_uuid=UUID("44444444-4444-4444-8444-444444444444"),
+        trip_uuid=UUID("22222222-2222-4222-8222-222222222222"),
+        trip_line_uuid=UUID("55555555-5555-4555-8555-555555555555"),
+        origin_cd=41,
+        sucursal=12,
+        articulo=62047,
+        quantity=Decimal(quantity),
+        units_per_package=Decimal(factor),
+        uom=uom,
+        requested_at=datetime.fromisoformat("2026-11-30T10:00:00-03:00"),
+    )
+
+
+class BridgeContractTests(TestCase):
+    def test_dmz_connection_uses_odbc17_tls_and_pyodbc_login_timeout(self) -> None:
+        settings = {
+            "PDD_BRIDGE_SQL_SERVER": "data-sync",
+            "PDD_BRIDGE_SQL_USER": "bridge_user",
+            "PDD_BRIDGE_SQL_PASSWORD": "test_only",
+            "PDD_BRIDGE_SQL_DRIVER": "ODBC Driver 17 for SQL Server",
+            "PDD_BRIDGE_TRUST_SERVER_CERTIFICATE": "yes",
+        }
+        with patch.dict("os.environ", settings, clear=True):
+            with patch.object(sgm_bridge, "create_engine") as create_engine:
+                sgm_bridge.build_dmz_engine()
+        url = create_engine.call_args.args[0]
+        self.assertEqual(url.query["driver"], "ODBC Driver 17 for SQL Server")
+        self.assertEqual(url.query["Encrypt"], "yes")
+        self.assertEqual(url.query["TrustServerCertificate"], "yes")
+        self.assertNotIn("Connection Timeout", url.query)
+        self.assertEqual(create_engine.call_args.kwargs["connect_args"], {"timeout": 10})
+
+    def test_quantity_conversion_preserves_the_approved_amount(self) -> None:
+        line = _line()
+        sgm_bridge.validate_line(line)
+        self.assertEqual(line.q_bultos, Decimal("8"))
+        self.assertEqual(line.q_bultos * line.q_factor, line.quantity)
+        self.assertEqual(len(line.terminal), 10)
+        with self.assertRaisesRegex(ValueError, "sin redondeo"):
+            sgm_bridge.validate_line(_line(quantity="1", factor="3"))
+        with self.assertRaisesRegex(ValueError, "KG"):
+            sgm_bridge.validate_line(_line(uom="KG"))
+
+    def test_candidate_reads_factor_from_import_line_column(self) -> None:
+        expected = _line()
+        row = {
+            "valkimia_import_uuid": expected.import_uuid,
+            "valkimia_import_line_uuid": expected.line_uuid,
+            "dispatch_trip_uuid": expected.trip_uuid,
+            "dispatch_trip_line_uuid": expected.trip_line_uuid,
+            "origin_cd": expected.origin_cd,
+            "sucursal": expected.sucursal,
+            "stop_sucursal": expected.sucursal,
+            "codigo_articulo": expected.articulo,
+            "imported_quantity": expected.quantity,
+            "planned_quantity": expected.quantity,
+            "published_quantity": expected.quantity,
+            "trip_line_status": "PUBLISH_PENDING",
+            "units_per_package": Decimal("6"),
+            "uom": "UNIT",
+            "requested_at": expected.requested_at,
+        }
+
+        class FakeConnection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+            def execute(self, *_args):
+                return SimpleNamespace(
+                    mappings=lambda: SimpleNamespace(all=lambda: [row])
+                )
+
+        engine = SimpleNamespace(connect=lambda: FakeConnection())
+        lines, issues = sgm_bridge.load_candidates(
+            engine, "TEST", "VALKIMIA", 1, None, None, "PROD"
+        )
+        self.assertEqual(issues, [])
+        self.assertEqual(lines[0].units_per_package, Decimal("6"))
+        self.assertEqual(lines[0].remote_environment, "PROD")
+        row["units_per_package"] = None
+        lines, issues = sgm_bridge.load_candidates(
+            engine, "TEST", "VALKIMIA", 1, None, None, "PROD"
+        )
+        self.assertEqual(lines, [])
+        self.assertIn("units_per_package", issues[0]["reason"])
+
+    def test_ambiguous_sgm_call_is_not_repeated_automatically(self) -> None:
+        line = _line()
+        ledger = {"status": "RESERVED", "payload_hash": line.payload_hash,
+                  "staging_id": 1, "u_id_sincro": None, "ini_id": None}
+        calls = 0
+
+        def reserve(*_args):
+            return dict(ledger)
+
+        def transition(_engine, _line, expected, next_status, **_kwargs):
+            self.assertEqual(ledger["status"], expected)
+            ledger["status"] = next_status
+
+        def remote_call(*_args):
+            nonlocal calls
+            calls += 1
+            raise TimeoutError("Respuesta perdida")
+
+        with patch.object(sgm_bridge, "reserve_line", reserve), \
+             patch.object(sgm_bridge, "transition", transition), \
+             patch.object(sgm_bridge, "call_sgm", remote_call):
+            first = sgm_bridge.process_line(object(), object(), line)
+            second = sgm_bridge.process_line(object(), object(), line)
+        self.assertEqual(first["status"], "UNKNOWN")
+        self.assertEqual(second["status"], "UNKNOWN")
+        self.assertEqual(calls, 1)
+
+    def test_confirmed_sgm_then_vk_is_acknowledged_once(self) -> None:
+        line = _line()
+        ledger = {"status": "RESERVED", "payload_hash": line.payload_hash,
+                  "staging_id": 1, "u_id_sincro": None, "ini_id": None}
+        calls = {"sgm": 0, "vk": 0, "pg": 0}
+
+        def transition(_engine, _line, expected, next_status, **kwargs):
+            self.assertEqual(ledger["status"], expected)
+            ledger.update(status=next_status)
+            ledger.update({key: value for key, value in kwargs.items()
+                           if key in {"u_id_sincro", "ini_id"} and value is not None})
+
+        def sgm(*_args):
+            calls["sgm"] += 1
+            return 0, 42, ""
+
+        def vk(*_args):
+            calls["vk"] += 1
+            return ""
+
+        def acknowledge(*_args):
+            calls["pg"] += 1
+
+        vk_row = {"INIId": 77, "INIEst": "ACO"}
+        with patch.object(sgm_bridge, "reserve_line", lambda *_: dict(ledger)), \
+             patch.object(sgm_bridge, "transition", transition), \
+             patch.object(sgm_bridge, "call_sgm", sgm), \
+             patch.object(sgm_bridge, "call_sgm_native_vk", vk), \
+             patch.object(sgm_bridge, "update_legacy_staging", lambda *a, **k: None), \
+             patch.object(sgm_bridge, "bridge_line_status", lambda *_: dict(ledger)), \
+             patch.object(sgm_bridge, "read_vk_row", lambda *_: vk_row), \
+             patch.object(sgm_bridge, "pg_is_acknowledged", lambda *_: calls["pg"] > 0), \
+             patch.object(sgm_bridge, "acknowledge_pg", acknowledge):
+            first = sgm_bridge.process_line(object(), object(), line)
+            second = sgm_bridge.process_line(object(), object(), line)
+        self.assertEqual(first["status"], "VK_OK")
+        self.assertEqual(second["status"], "VK_OK")
+        self.assertEqual(calls, {"sgm": 1, "vk": 1, "pg": 1})
+
+    def test_bridge_deployments_start_in_preview_without_active_schedule(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        for filename, name in (
+            ("prefect.yaml", "PDD_SGM_BRIDGE_TEST"),
+            ("prefect.dmz-bridge.yaml", "PDD_SGM_BRIDGE_TEST_TO_PROD_MANUAL"),
+            ("prefect.prod.yaml", "PDD_SGM_BRIDGE_PROD_MANUAL"),
+            ("prefect.prod.yaml", "PDD_SGM_BRIDGE_INTERVAL_PROD"),
+        ):
+            config = yaml.safe_load((root / filename).read_text(encoding="utf-8"))
+            deployment = next(
+                item for item in config["deployments"] if item["name"] == name
+            )
+            self.assertFalse(deployment["parameters"]["execute"])
+            self.assertEqual(deployment["parameters"]["max_lines"], 1)
+            self.assertEqual(deployment["parameters"]["adapter_code"], "VALKIMIA")
+            self.assertFalse(any(
+                schedule["active"] for schedule in deployment.get("schedules", [])
+            ))
+
+    def test_dmz_deployment_uses_existing_worker_and_its_own_env(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        config = yaml.safe_load(
+            (root / "prefect.dmz-bridge.yaml").read_text(encoding="utf-8")
+        )
+        deployment = config["deployments"][0]
+        self.assertEqual(deployment["work_pool"]["name"], "dmz-diarco")
+        self.assertEqual(
+            deployment["work_pool"]["job_variables"]["env"]["PDD_BRIDGE_ENV_PATH"],
+            "E:/ETL/ETL_DIARCO/PDD/backend/.env.sgm-bridge",
+        )
+
+    def test_preview_does_not_connect_to_dmz_or_publish(self) -> None:
+        from pdd_backend.flows import sgm_bridge as flow_module
+
+        class FakeEngine:
+            def dispose(self):
+                pass
+
+        with patch.object(flow_module.OperationalSettings, "from_env",
+                          return_value=SimpleNamespace(target_environment="TEST")), \
+             patch.object(flow_module, "build_operational_engine",
+                          return_value=FakeEngine()), \
+             patch.object(flow_module, "load_candidates",
+                          return_value=([_line()], [])), \
+             patch.object(flow_module, "build_dmz_engine",
+                          side_effect=AssertionError("DMZ no debe abrirse")), \
+             patch.object(flow_module, "get_run_logger",
+                          return_value=SimpleNamespace(info=lambda *a, **k: None)):
+            result = flow_module.pdd_sgm_bridge_flow.fn(adapter_code="VALKIMIA")
+        self.assertEqual(result["mode"], "PREVIEW")
+        self.assertEqual(result["selected"], 1)
+        self.assertEqual(result["lines"][0]["sgm_user"], "CONNEXA")
+        self.assertEqual(result["lines"][0]["sgm_terminal"], _line().terminal)
+
+    def test_execute_requires_explicit_write_gate(self) -> None:
+        from pdd_backend.flows import sgm_bridge as flow_module
+
+        with patch.dict("os.environ", {"PDD_BRIDGE_ENABLE_WRITES": "false"}), \
+             patch.object(flow_module.OperationalSettings, "from_env",
+                          return_value=SimpleNamespace(target_environment="TEST")), \
+             patch.object(flow_module, "build_operational_engine",
+                          side_effect=AssertionError("No debe abrir PostgreSQL")), \
+             patch.object(flow_module, "get_run_logger",
+                          return_value=SimpleNamespace(info=lambda *a, **k: None)):
+            with self.assertRaisesRegex(RuntimeError, "ENABLE_WRITES"):
+                flow_module.pdd_sgm_bridge_flow.fn(
+                    adapter_code="VALKIMIA", execute=True
+                )
+
+    def test_test_to_prod_requires_separate_cross_environment_gate(self) -> None:
+        from pdd_backend.flows import sgm_bridge as flow_module
+
+        enabled = {
+            "PDD_BRIDGE_ENABLE_WRITES": "true",
+            "PDD_BRIDGE_SGM_CALL_CONFIRMED": "true",
+            "PDD_BRIDGE_NATIVE_VK_CONFIRMED": "true",
+            "PDD_BRIDGE_QUANTITY_MAPPING_CONFIRMED": "true",
+            "PDD_BRIDGE_API_PUBLISHER_DISABLED": "true",
+            "PDD_BRIDGE_LEGACY_RETURNS_CONFIRMED": "true",
+            "PDD_BRIDGE_REMOTE_ENVIRONMENT": "PROD",
+            "PDD_BRIDGE_SGM_LINKED_SERVER": "DIARCOP001",
+            "PDD_BRIDGE_ALLOW_TEST_TO_PROD": "false",
+        }
+        with patch.dict("os.environ", enabled), \
+             patch.object(flow_module.OperationalSettings, "from_env",
+                          return_value=SimpleNamespace(target_environment="TEST")), \
+             patch.object(flow_module, "build_operational_engine",
+                          side_effect=AssertionError("No debe abrir PostgreSQL")), \
+             patch.object(flow_module, "get_run_logger",
+                          return_value=SimpleNamespace(info=lambda *a, **k: None)):
+            with self.assertRaisesRegex(RuntimeError, "Cruce de ambientes"):
+                flow_module.pdd_sgm_bridge_flow.fn(
+                    trip_uuid=str(_line().trip_uuid),
+                    line_uuid=str(_line().line_uuid),
+                    execute=True,
+                )

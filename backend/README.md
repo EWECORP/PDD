@@ -236,6 +236,13 @@ aislada `pdd-test-127`; DESA usa la cola aislada `pdd-desa`. El orquestador comp
 corre a las 21:15 y la materialización operativa de DESA a las 21:00, siempre
 en `America/Argentina/Buenos_Aires`.
 
+El deployment `PDD_SGM_BRIDGE_TEST` agrega un camino temporal de envio de
+importaciones PDD a SGM/Valkimia. Comienza en vista previa (`execute=false`),
+con una linea por corrida y schedule inactivo. Produccion tiene
+`PDD_SGM_BRIDGE_PROD_MANUAL` y un intervalo productivo desactivado. Ver
+[`documentacion/27_puente_prefect_controlado_connexa_sgm_valkimia_20261130.md`](../documentacion/27_puente_prefect_controlado_connexa_sgm_valkimia_20261130.md)
+para preflight, DDL DMZ, variables, piloto y recuperacion.
+
 Producción no se despliega con ese archivo. `prefect.prod.yaml` contiene
 exclusivamente deployments con sufijo `_PROD`, usa la cola existente `pdd` y
 entrega inicialmente inactivos los schedules. Esto evita que TEST, DESA y PROD

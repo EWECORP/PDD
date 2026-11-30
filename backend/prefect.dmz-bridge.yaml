@@ -1,0 +1,27 @@
+name: pdd_sgm_bridge_dmz
+prefect-version: 3.4.1
+
+pull:
+  - prefect.deployments.steps.set_working_directory:
+      directory: E:/ETL/ETL_DIARCO/PDD/backend
+
+deployments:
+  - name: PDD_SGM_BRIDGE_TEST_TO_PROD_MANUAL
+    entrypoint: pdd_backend/flows/sgm_bridge.py:pdd_sgm_bridge_flow
+    description: Piloto manual desde CONNEXA TEST hacia SGM/Valkimia PROD; preview por defecto.
+    parameters:
+      adapter_code: VALKIMIA
+      execute: false
+      reconcile_only: false
+      max_lines: 1
+    tags:
+      - pdd
+      - sgm-bridge
+      - test-to-prod
+      - manual
+    work_pool:
+      name: dmz-diarco
+      work_queue_name: default
+      job_variables:
+        env:
+          PDD_BRIDGE_ENV_PATH: E:/ETL/ETL_DIARCO/PDD/backend/.env.sgm-bridge

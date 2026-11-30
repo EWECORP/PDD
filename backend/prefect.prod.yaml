@@ -7,6 +7,45 @@ work_pool:
   job_variables: {}
 
 deployments:
+  - name: PDD_SGM_BRIDGE_PROD_MANUAL
+    entrypoint: pdd_backend/flows/sgm_bridge.py:pdd_sgm_bridge_flow
+    description: Puente PDD a SGM/Valkimia en produccion; manual y vista previa por defecto.
+    parameters:
+      adapter_code: VALKIMIA
+      execute: false
+      reconcile_only: false
+      max_lines: 1
+    tags:
+      - pdd
+      - prod
+      - sgm-bridge
+      - manual
+    work_pool:
+      name: diarco-pdd
+      work_queue_name: pdd
+
+  - name: PDD_SGM_BRIDGE_INTERVAL_PROD
+    entrypoint: pdd_backend/flows/sgm_bridge.py:pdd_sgm_bridge_flow
+    description: Intervalo productivo del puente; desactivado y en vista previa hasta completar el piloto.
+    parameters:
+      adapter_code: VALKIMIA
+      execute: false
+      reconcile_only: false
+      max_lines: 1
+    schedules:
+      - cron: "*/30 * * * *"
+        timezone: America/Argentina/Buenos_Aires
+        slug: pdd-sgm-bridge-prod-30min
+        active: false
+    tags:
+      - pdd
+      - prod
+      - sgm-bridge
+      - controlled
+    work_pool:
+      name: diarco-pdd
+      work_queue_name: pdd
+
   - name: PDD_INVENTORY_COVERAGE_PRECHECK_PROD
     entrypoint: pdd_backend/flows/inventory_coverage.py:pdd_inventory_coverage_flow
     description: Verificacion anticipada de politicas Inventory en Produccion.

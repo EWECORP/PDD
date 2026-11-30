@@ -4,7 +4,7 @@
 **Versión:** 1.0 para estimación y comienzo del desarrollo  
 **Estado:** propuesta funcional; contratos físicos y comportamiento de los SP desplegados pendientes de validación con SGM/Valkimia  
 **Destinatario:** equipo BACK de CONNEXA  
-**Modalidad:** servicio API en la DMZ con persistencia y procesamiento propios. **La publicación de transferencias no se implementa como flujo Prefect.**
+**Modalidad objetivo:** servicio API en la DMZ con persistencia y procesamiento propios. **Actualización 2026-11-30:** mientras se desarrolla esa API, se habilita como camino transitorio alternativo el [flujo Prefect controlado](27_puente_prefect_controlado_connexa_sgm_valkimia_20261130.md). Ambos caminos comparten identidades y reglas; no deben publicar simultáneamente la misma línea.
 
 ## 1. Objetivo y resultado esperado
 
@@ -122,7 +122,7 @@ Cabeceras: `Authorization` de servicio, `Idempotency-Key` obligatoria, `X-Correl
 }
 ```
 
-`requestedQuantity` representa la cantidad congelada que Stock Management decidió publicar para esa línea. Antes de implementar el mapeo, SGM debe confirmar si `q_bultos` espera bultos y cómo convertir `UNIT` a esa unidad; el ejemplo **no prescribe** una conversión. El servicio rechaza cantidades/factores no representables. La versión de viaje es informativa para trazabilidad y control de duplicados; una revisión posterior a una alta remota requiere nueva identidad o procedimiento de compensación acordado.
+`requestedQuantity` representa la cantidad congelada que Stock Management decidió publicar para esa línea. `unitsPerPackage` debe provenir de `stock_management.pdd_valkimia_import_line.units_per_package` de esa misma línea; la columna ya existe en CONNEXA. BACK debe validar que el valor del payload coincida con la fila y rechazar nulos o cambios de factor para una identidad ya publicada. Antes de implementar el mapeo, SGM debe confirmar si `q_bultos` espera bultos y cómo convertir `UNIT` a esa unidad; el ejemplo **no prescribe** una conversión. El servicio rechaza cantidades/factores no representables. La versión de viaje es informativa para trazabilidad y control de duplicados; una revisión posterior a una alta remota requiere nueva identidad o procedimiento de compensación acordado.
 
 ### 5.2 Respuesta al registro y consulta
 
@@ -186,7 +186,7 @@ Una transacción local DMZ no garantiza atomicidad de las altas remotas por link
 | `originCd` | `c_sucu_orig` | CD 41; confirmar código del sistema remoto. |
 | `sucursal` | `c_sucu_dest` | Validar equivalencia SGM. |
 | `codigoArticulo` | `c_articulo` | Validar catálogo y rango decimal. |
-| `requestedQuantity`, `uom`, `unitsPerPackage` | `q_bultos`, `q_factor`, `q_requerida` | Definir fórmula y precisión con SGM; prohibir redondeo implícito. |
+| `requestedQuantity`, `uom`, `unitsPerPackage` | `q_bultos`, `q_factor`, `q_requerida` | Leer el factor de `pdd_valkimia_import_line.units_per_package`; definir fórmula y precisión con SGM; prohibir redondeo implícito. |
 | `plannedDeliveryAt` / `requestedAt` | `f_alta` u otro dato autorizado | Confirmar semántica: alta no es necesariamente fecha de entrega. |
 | Identidad técnica del emisor | `vchUsuario`, `vchTerminal` | Usuario de integración distinguible y auditado. |
 | Resultado SGM | `u_id_sincro`, RC, mensaje | Guardar sin reinterpretar `u_id_sincro` como `INIId`. |

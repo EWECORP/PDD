@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<9"]
+sgm-bridge = ["pyodbc>=5,<6"]
 
 [project.scripts]
 pdd-etl = "pdd_backend.cli:main"

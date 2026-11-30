@@ -7,6 +7,27 @@ work_pool:
   job_variables: {}
 
 deployments:
+  - name: PDD_SGM_BRIDGE_TEST
+    entrypoint: pdd_backend/flows/sgm_bridge.py:pdd_sgm_bridge_flow
+    description: Puente PDD a SGM/Valkimia; vista previa y un maximo de una linea por defecto.
+    parameters:
+      adapter_code: VALKIMIA
+      execute: false
+      reconcile_only: false
+      max_lines: 1
+    schedules:
+      - cron: "*/30 * * * *"
+        timezone: America/Argentina/Buenos_Aires
+        slug: pdd-sgm-bridge-test-30min
+        active: false
+    tags:
+      - pdd
+      - sgm-bridge
+      - controlled
+    work_pool:
+      name: diarco-pdd
+      work_queue_name: pdd-test-127
+
   - name: PDD_INVENTORY_COVERAGE_PRECHECK
     entrypoint: pdd_backend/flows/inventory_coverage.py:pdd_inventory_coverage_flow
     parameters: {}
