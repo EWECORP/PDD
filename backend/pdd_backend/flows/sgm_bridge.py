@@ -12,6 +12,7 @@ from prefect import flow, get_run_logger
 from pdd_backend.config import OperationalSettings
 from pdd_backend.db import build_operational_engine
 from pdd_backend.jobs.sgm_bridge import (
+    BRIDGE_ROUTE_VERSION,
     build_dmz_engine,
     load_candidates,
     preflight_dmz,
@@ -74,7 +75,12 @@ def pdd_sgm_bridge_flow(
         if not _enabled("PDD_BRIDGE_SGM_CALL_CONFIRMED"):
             raise RuntimeError("Falta validar SP de alta SGM en este ambiente")
         if not _enabled("PDD_BRIDGE_NATIVE_VK_CONFIRMED"):
-            raise RuntimeError("Falta validar sincronizacion SGM -> VK y terminal")
+            raise RuntimeError("Falta validar sincronizacion SGM -> VK por articulo")
+        if not _enabled("PDD_BRIDGE_SGM_ENTRY_DISABLED"):
+            raise RuntimeError(
+                "Falta confirmar que SGM no acepta nuevas transferencias "
+                "durante la ruta nativa por articulo"
+            )
         if not _enabled("PDD_BRIDGE_QUANTITY_MAPPING_CONFIRMED"):
             raise RuntimeError("Falta validar conversion UNIT -> bultos/factor con SGM")
         if not _enabled("PDD_BRIDGE_API_PUBLISHER_DISABLED"):
@@ -130,6 +136,7 @@ def pdd_sgm_bridge_flow(
                 })
             seen_pairs.add(pair)
         result = {
+            "route_version": BRIDGE_ROUTE_VERSION,
             "environment": environment,
             "remote_environment": remote_environment,
             "mode": "RECONCILE" if reconcile_only else "EXECUTE" if execute else "PREVIEW",
@@ -154,8 +161,9 @@ def pdd_sgm_bridge_flow(
             "outcomes": [],
         }
         logger.info(
-            "Puente %s: ambiente=%s, importaciones=%s, lineas=%s, incidencias=%s",
-            result["mode"], environment, source_adapter, len(lines), len(issues),
+            "Puente %s version=%s: ambiente=%s, importaciones=%s, lineas=%s, incidencias=%s",
+            result["mode"], BRIDGE_ROUTE_VERSION, environment,
+            source_adapter, len(lines), len(issues),
         )
         if not execute and not reconcile_only:
             return result

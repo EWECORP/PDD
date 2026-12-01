@@ -5,7 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 import yaml
@@ -31,6 +31,42 @@ def _line(*, quantity: str = "48", factor: str = "6", uom: str = "UNIT") -> sgm_
 
 
 class BridgeContractTests(TestCase):
+    def test_remote_call_sets_query_timeout_on_driver_connection(self) -> None:
+        class CursorWithoutTimeout:
+            __slots__ = ("description", "executed")
+
+            def __init__(self):
+                self.description = [("rc",), ("u_id_sincro",), ("message",)]
+                self.executed = False
+
+            def execute(self, _sql, _params):
+                self.executed = True
+
+            def fetchone(self):
+                return (0, 42, "")
+
+        driver = SimpleNamespace(autocommit=False, timeout=0)
+        cursor = CursorWithoutTimeout()
+
+        def new_cursor():
+            self.assertEqual(driver.timeout, 120)
+            return cursor
+
+        pool_connection = SimpleNamespace(
+            driver_connection=driver,
+            cursor=new_cursor,
+            detach=lambda: None,
+            close=lambda: None,
+        )
+        engine = SimpleNamespace(raw_connection=lambda: pool_connection)
+        result = sgm_bridge._remote_select(
+            engine, "SELECT 1", (), {"rc", "u_id_sincro", "message"}
+        )
+        self.assertEqual(result["u_id_sincro"], 42)
+        self.assertTrue(cursor.executed)
+        self.assertTrue(driver.autocommit)
+        self.assertEqual(driver.timeout, 120)
+
     def test_dmz_connection_uses_odbc17_tls_and_pyodbc_login_timeout(self) -> None:
         settings = {
             "PDD_BRIDGE_SQL_SERVER": "data-sync",
@@ -126,6 +162,7 @@ class BridgeContractTests(TestCase):
 
         with patch.object(sgm_bridge, "reserve_line", reserve), \
              patch.object(sgm_bridge, "transition", transition), \
+             patch.object(sgm_bridge, "assert_no_pending_article", lambda *_: None), \
              patch.object(sgm_bridge, "call_sgm", remote_call):
             first = sgm_bridge.process_line(object(), object(), line)
             second = sgm_bridge.process_line(object(), object(), line)
@@ -159,8 +196,11 @@ class BridgeContractTests(TestCase):
         vk_row = {"INIId": 77, "INIEst": "ACO"}
         with patch.object(sgm_bridge, "reserve_line", lambda *_: dict(ledger)), \
              patch.object(sgm_bridge, "transition", transition), \
+             patch.object(sgm_bridge, "assert_no_pending_article", lambda *_: None), \
              patch.object(sgm_bridge, "call_sgm", sgm), \
              patch.object(sgm_bridge, "call_sgm_native_vk", vk), \
+             patch.object(sgm_bridge, "assert_native_vk_scope", lambda *_: None), \
+             patch.object(sgm_bridge, "sgm_is_sent", lambda *_: True), \
              patch.object(sgm_bridge, "update_legacy_staging", lambda *a, **k: None), \
              patch.object(sgm_bridge, "bridge_line_status", lambda *_: dict(ledger)), \
              patch.object(sgm_bridge, "read_vk_row", lambda *_: vk_row), \
@@ -171,6 +211,103 @@ class BridgeContractTests(TestCase):
         self.assertEqual(first["status"], "VK_OK")
         self.assertEqual(second["status"], "VK_OK")
         self.assertEqual(calls, {"sgm": 1, "vk": 1, "pg": 1})
+
+    def test_existing_pending_article_blocks_sgm_creation(self) -> None:
+        line = _line()
+        ledger = {"status": "RESERVED"}
+        with patch.object(sgm_bridge, "reserve_line", return_value=ledger), \
+             patch.object(sgm_bridge, "assert_no_pending_article",
+                          side_effect=RuntimeError("otro pendiente")), \
+             patch.object(sgm_bridge, "call_sgm") as sgm:
+            result = sgm_bridge.process_line(object(), object(), line)
+        self.assertEqual(result["status"], "RESERVED")
+        self.assertIn("otro pendiente", result["reason"])
+        sgm.assert_not_called()
+
+    def test_weight_article_blocks_sgm_creation_for_unit_line(self) -> None:
+        line = _line()
+        engine = MagicMock()
+        connection = engine.connect.return_value.__enter__.return_value
+        article = MagicMock()
+        article.mappings.return_value.all.return_value = [
+            {"M_VENDE_POR_PESO": "S"}
+        ]
+        pending = MagicMock()
+        pending.scalar_one_or_none.return_value = None
+        connection.execute.side_effect = [article, pending]
+        with self.assertRaisesRegex(RuntimeError, "no es UNIT"):
+            sgm_bridge.assert_no_pending_article(engine, line)
+
+    def test_native_vk_uses_article_with_null_terminal(self) -> None:
+        line = _line()
+        with patch.object(sgm_bridge, "_remote_select",
+                          return_value={"message": ""}) as remote:
+            sgm_bridge.call_sgm_native_vk(object(), line)
+        sql = remote.call_args.args[1]
+        params = remote.call_args.args[2]
+        self.assertIn("@pC_ARTICULO=?, @pTerminal=NULL", sql)
+        self.assertEqual(params, (line.articulo,))
+
+    def test_native_scope_rejects_two_pending_rows_of_same_article(self) -> None:
+        line = _line()
+        engine = MagicMock()
+        connection = engine.connect.return_value.__enter__.return_value
+        pending = MagicMock()
+        pending.mappings.return_value.all.return_value = [
+            {"U_ID_SINCRO": 42}, {"U_ID_SINCRO": 43}
+        ]
+        existing_vk = MagicMock()
+        existing_vk.scalar_one.return_value = 0
+        connection.execute.side_effect = [pending, existing_vk]
+        with self.assertRaisesRegex(RuntimeError, "cero o varias"):
+            sgm_bridge.assert_native_vk_scope(engine, line, 42)
+
+    def test_reconcile_does_not_acknowledge_when_sgm_is_not_sent(self) -> None:
+        line = _line()
+        ledger = {"status": "VK_CALLING", "u_id_sincro": 42, "ini_id": None}
+        with patch.object(sgm_bridge, "bridge_line_status", return_value=ledger), \
+             patch.object(sgm_bridge, "read_vk_row",
+                          return_value={"INIId": 77}), \
+             patch.object(sgm_bridge, "sgm_is_sent", return_value=False), \
+             patch.object(sgm_bridge, "acknowledge_pg") as acknowledge:
+            result = sgm_bridge.reconcile_line(object(), object(), line)
+        self.assertEqual(result["status"], "UNKNOWN")
+        acknowledge.assert_not_called()
+
+    def test_reconcile_sgm_ok_when_native_job_already_sent(self) -> None:
+        line = _line()
+        ledger = {"status": "SGM_OK", "u_id_sincro": 42, "ini_id": None}
+        vk_row = {"INIId": 77, "INIEst": "ACO"}
+
+        def transition(_engine, _line, expected, next_status, **kwargs):
+            self.assertEqual(ledger["status"], expected)
+            ledger.update(status=next_status, ini_id=kwargs["ini_id"])
+
+        with patch.object(sgm_bridge, "bridge_line_status", return_value=ledger), \
+             patch.object(sgm_bridge, "read_vk_row", return_value=vk_row), \
+             patch.object(sgm_bridge, "sgm_is_sent", return_value=True), \
+             patch.object(sgm_bridge, "transition", side_effect=transition), \
+             patch.object(sgm_bridge, "update_legacy_staging"), \
+             patch.object(sgm_bridge, "pg_is_acknowledged", return_value=False), \
+             patch.object(sgm_bridge, "acknowledge_pg") as acknowledge:
+            result = sgm_bridge.reconcile_line(object(), object(), line)
+        self.assertEqual(result["status"], "VK_OK")
+        self.assertEqual(result["ini_id"], "77")
+        acknowledge.assert_called_once()
+
+    def test_native_vk_is_not_called_without_unique_matching_sgm_pending(self) -> None:
+        line = _line()
+        ledger = {"status": "SGM_OK", "u_id_sincro": 42}
+        with patch.object(sgm_bridge, "reserve_line", return_value=ledger), \
+             patch.object(sgm_bridge, "bridge_line_status", return_value=ledger), \
+             patch.object(sgm_bridge, "update_legacy_staging"), \
+             patch.object(sgm_bridge, "assert_native_vk_scope",
+                          side_effect=RuntimeError("otro pendiente")), \
+             patch.object(sgm_bridge, "call_sgm_native_vk") as vk:
+            result = sgm_bridge.process_line(object(), object(), line)
+        self.assertEqual(result["status"], "SGM_OK")
+        self.assertIn("otro pendiente", result["reason"])
+        vk.assert_not_called()
 
     def test_bridge_deployments_start_in_preview_without_active_schedule(self) -> None:
         root = Path(__file__).resolve().parents[1]
@@ -222,6 +359,7 @@ class BridgeContractTests(TestCase):
                           return_value=SimpleNamespace(info=lambda *a, **k: None)):
             result = flow_module.pdd_sgm_bridge_flow.fn(adapter_code="VALKIMIA")
         self.assertEqual(result["mode"], "PREVIEW")
+        self.assertEqual(result["route_version"], "native-article-scope-unit-20261201-r2")
         self.assertEqual(result["selected"], 1)
         self.assertEqual(result["lines"][0]["sgm_user"], "CONNEXA")
         self.assertEqual(result["lines"][0]["sgm_terminal"], _line().terminal)
@@ -248,6 +386,7 @@ class BridgeContractTests(TestCase):
             "PDD_BRIDGE_ENABLE_WRITES": "true",
             "PDD_BRIDGE_SGM_CALL_CONFIRMED": "true",
             "PDD_BRIDGE_NATIVE_VK_CONFIRMED": "true",
+            "PDD_BRIDGE_SGM_ENTRY_DISABLED": "true",
             "PDD_BRIDGE_QUANTITY_MAPPING_CONFIRMED": "true",
             "PDD_BRIDGE_API_PUBLISHER_DISABLED": "true",
             "PDD_BRIDGE_LEGACY_RETURNS_CONFIRMED": "true",

@@ -21,6 +21,7 @@ from sqlalchemy import URL, Engine, create_engine, text
 
 
 BRIDGE_STATE = "PDD_BRIDGE"
+BRIDGE_ROUTE_VERSION = "native-article-scope-unit-20261201-r2"
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 LINKED_SERVER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 
@@ -43,7 +44,7 @@ class BridgeLine:
 
     @property
     def terminal(self) -> str:
-        # Diez caracteres: identifica la linea en el filtro nativo de SGM.
+        # Diez caracteres: identifica la linea creada en T058 y el staging.
         return "P" + self.line_uuid.hex[:9].upper()
 
     @property
@@ -436,9 +437,15 @@ def _remote_select(engine: Engine, sql: str, params: tuple[Any, ...],
     """Consume resultsets auxiliares de SP remotos hasta el SELECT final."""
     connection = engine.raw_connection()
     try:
-        connection.autocommit = True
+        # La llamada remota modifica autocommit/timeout; no devolver esta
+        # conexion al pool para consultas SQLAlchemy posteriores.
+        connection.detach()
+        driver_connection = connection.driver_connection
+        driver_connection.autocommit = True
+        driver_connection.timeout = int(os.getenv(
+            "PDD_BRIDGE_RPC_TIMEOUT_SECONDS", "120"
+        ))
         cursor = connection.cursor()
-        cursor.timeout = int(os.getenv("PDD_BRIDGE_RPC_TIMEOUT_SECONDS", "120"))
         cursor.execute(sql, params)
         while True:
             if cursor.description:
@@ -482,20 +489,93 @@ def call_sgm_native_vk(engine: Engine, line: BridgeLine) -> str:
         SET NOCOUNT ON;
         DECLARE @msg varchar(255) = '';
         EXEC {linked}.[DiarcoP].[dbo].[SD03_GERENCIA_SINCRO_IDA_VK]
-            @pC_ARTICULO=?, @pTerminal=?, @vchMensaje=@msg OUTPUT;
+            @pC_ARTICULO=?, @pTerminal=NULL, @vchMensaje=@msg OUTPUT;
         SELECT @msg AS message;
     """
     result = _remote_select(
-        engine, sql, (line.articulo, line.terminal), {"message"}
+        engine, sql, (line.articulo,), {"message"}
     )
     return str(result["message"] or "")
+
+
+def assert_no_pending_article(engine: Engine, line: BridgeLine) -> None:
+    """Evita crear T058 si la ruta VK por articulo ya alcanzaria otra fila."""
+    linked = linked_server_name()
+    with engine.connect() as connection:
+        article = connection.execute(text(f"""
+            SELECT TOP (2) M_VENDE_POR_PESO
+            FROM {linked}.[DiarcoP].[dbo].[T050_ARTICULOS]
+            WHERE C_ARTICULO=:articulo
+        """), {"articulo": line.articulo}).mappings().all()
+        existing = connection.execute(text(f"""
+            SELECT TOP (1) U_ID_SINCRO
+            FROM {linked}.[DiarcoP].[dbo].[T058_ARTICULOS_TRANSF_PEND]
+            WHERE C_ARTICULO=:articulo AND C_SUCU_ORIG=:origin_cd
+              AND M_ENVIADO='N'
+        """), {
+            "articulo": line.articulo, "origin_cd": line.origin_cd,
+        }).scalar_one_or_none()
+    if len(article) != 1 or str(article[0]["M_VENDE_POR_PESO"] or "").strip() != "N":
+        raise RuntimeError("El articulo SGM no es UNIT sin venta por peso")
+    if existing is not None:
+        raise RuntimeError(
+            "SGM ya tiene otra transferencia pendiente del articulo; "
+            "no crear la linea PDD"
+        )
+
+
+def assert_native_vk_scope(engine: Engine, line: BridgeLine, sgm_id: int) -> None:
+    """La ruta nativa selecciona por articulo; exigir un unico pendiente propio."""
+    linked = linked_server_name()
+    with engine.connect() as connection:
+        pending = connection.execute(text(f"""
+            SELECT TOP (2) U_ID_SINCRO, C_SUCU_DEST, Q_BULTOS,
+                   Q_FACTOR, C_TERMINAL, C_USUARIO
+            FROM {linked}.[DiarcoP].[dbo].[T058_ARTICULOS_TRANSF_PEND]
+            WHERE C_ARTICULO=:articulo AND C_SUCU_ORIG=:origin_cd
+              AND M_ENVIADO='N'
+            ORDER BY U_ID_SINCRO
+        """), {
+            "articulo": line.articulo, "origin_cd": line.origin_cd,
+        }).mappings().all()
+        existing_vk = connection.execute(text("""
+            SELECT COUNT_BIG(*)
+            FROM repl.V_VALKIMIA_ESTADO_TRANFERENCIAS
+            WHERE INIIdSincro=:sgm_id
+        """), {"sgm_id": sgm_id}).scalar_one()
+    if len(pending) != 1:
+        raise RuntimeError(
+            "SGM tiene cero o varias transferencias pendientes del articulo; "
+            "la ruta nativa no puede aislar esta linea"
+        )
+    row = pending[0]
+    if (int(row["U_ID_SINCRO"]) != sgm_id
+            or int(row["C_SUCU_DEST"]) != line.sucursal
+            or _decimal(row["Q_BULTOS"], "Q_BULTOS") != line.q_bultos
+            or int(row["Q_FACTOR"]) != line.q_factor
+            or str(row["C_TERMINAL"] or "").strip() != line.terminal
+            or str(row["C_USUARIO"] or "").strip() != "CONNEXA"):
+        raise RuntimeError("El unico pendiente SGM no coincide con la linea PDD")
+    if int(existing_vk) != 0:
+        raise RuntimeError("Ya existe IntNecIN para U_ID_SINCRO; conciliar sin reenvio")
+
+
+def sgm_is_sent(engine: Engine, sgm_id: int) -> bool:
+    linked = linked_server_name()
+    with engine.connect() as connection:
+        rows = connection.execute(text(f"""
+            SELECT TOP (2) M_ENVIADO
+            FROM {linked}.[DiarcoP].[dbo].[T058_ARTICULOS_TRANSF_PEND]
+            WHERE U_ID_SINCRO=:sgm_id
+        """), {"sgm_id": sgm_id}).mappings().all()
+    return len(rows) == 1 and str(rows[0]["M_ENVIADO"]).strip() == "S"
 
 
 def read_vk_row(engine: Engine, line: BridgeLine, sgm_id: int) -> dict[str, Any] | None:
     with engine.connect() as connection:
         rows = connection.execute(text("""
             SELECT TOP (2) INIId, INIIdSincro, INIEst, INIDepId,
-                   INIEntId, INIArtId, INIUxB, INICnt1,
+                   INIEntId, INIArtId, INIUxB, INICnt1, INICnt2,
                    INICnt1Pre, INICnt1Rem
             FROM repl.V_VALKIMIA_ESTADO_TRANFERENCIAS
             WHERE INIIdSincro=:sgm_id
@@ -509,6 +589,7 @@ def read_vk_row(engine: Engine, line: BridgeLine, sgm_id: int) -> dict[str, Any]
         or int(row["INIEntId"]) != line.sucursal
         or int(row["INIArtId"]) != line.articulo
         or _decimal(row["INICnt1"], "INICnt1") != line.quantity
+        or _decimal(row["INICnt2"], "INICnt2") != 0
         or int(row["INIUxB"]) != line.q_factor
     ):
         return None
@@ -635,6 +716,11 @@ def process_line(dmz_engine: Engine, pg_engine: Engine,
                 "reason": "Resultado remoto ambiguo; requiere conciliacion"}
 
     if status == "RESERVED":
+        try:
+            assert_no_pending_article(dmz_engine, line)
+        except Exception as exc:
+            return {"line_uuid": str(line.line_uuid), "status": "RESERVED",
+                    "reason": f"Preflight SGM bloqueado: {exc}"}
         transition(dmz_engine, line, "RESERVED", "SGM_CALLING")
         try:
             rc, sgm_id, message = call_sgm(dmz_engine, line)
@@ -655,21 +741,27 @@ def process_line(dmz_engine: Engine, pg_engine: Engine,
     if status == "SGM_OK":
         sgm_id = bridge_line_status(dmz_engine, line)["u_id_sincro"]
         update_legacy_staging(dmz_engine, line, sgm_id=int(sgm_id))
+        try:
+            assert_native_vk_scope(dmz_engine, line, int(sgm_id))
+        except Exception as exc:
+            return {"line_uuid": str(line.line_uuid), "status": "SGM_OK",
+                    "reason": f"Sin aislamiento para VK: {exc}"}
         transition(dmz_engine, line, "SGM_OK", "VK_CALLING")
         try:
             call_sgm_native_vk(dmz_engine, line)
             vk_row = read_vk_row(dmz_engine, line, int(sgm_id))
+            sent = sgm_is_sent(dmz_engine, int(sgm_id))
         except Exception as exc:
             transition(dmz_engine, line, "VK_CALLING", "UNKNOWN",
                        error_code="VK_CALL_UNKNOWN", error_message=str(exc))
             return {"line_uuid": str(line.line_uuid), "status": "UNKNOWN",
                     "reason": "La respuesta VK es ambigua"}
-        if vk_row is None:
+        if vk_row is None or not sent:
             transition(dmz_engine, line, "VK_CALLING", "UNKNOWN",
                        error_code="VK_NOT_VERIFIED",
-                       error_message="Sin una unica IntNecIN coincidente")
+                       error_message="IntNecIN o marca M_ENVIADO no coincidente")
             return {"line_uuid": str(line.line_uuid), "status": "UNKNOWN",
-                    "reason": "Alta VK no verificada por INIIdSincro"}
+                    "reason": "Alta VK o marca SGM no verificada"}
         transition(dmz_engine, line, "VK_CALLING", "VK_OK",
                    ini_id=int(vk_row["INIId"]))
         status = "VK_OK"
@@ -677,6 +769,9 @@ def process_line(dmz_engine: Engine, pg_engine: Engine,
     if status == "VK_OK":
         ledger = bridge_line_status(dmz_engine, line)
         update_legacy_staging(dmz_engine, line, ini_id=int(ledger["ini_id"]))
+        if not sgm_is_sent(dmz_engine, int(ledger["u_id_sincro"])):
+            return {"line_uuid": str(line.line_uuid), "status": "UNKNOWN",
+                    "reason": "SGM no confirma M_ENVIADO=S"}
         if pg_is_acknowledged(pg_engine, line, int(ledger["u_id_sincro"]),
                               int(ledger["ini_id"])):
             return {"line_uuid": str(line.line_uuid), "status": "VK_OK",
@@ -700,13 +795,16 @@ def reconcile_line(dmz_engine: Engine, pg_engine: Engine,
         return {"line_uuid": str(line.line_uuid), "status": "NOT_STAGED"}
     status = str(ledger["status"])
     sgm_id = ledger["u_id_sincro"]
-    if not sgm_id or status not in {"UNKNOWN", "VK_CALLING", "VK_OK"}:
+    if not sgm_id or status not in {"SGM_OK", "UNKNOWN", "VK_CALLING", "VK_OK"}:
         return {"line_uuid": str(line.line_uuid), "status": status,
                 "reason": "Sin identidad SGM verificable; revision manual"}
     vk_row = read_vk_row(dmz_engine, line, int(sgm_id))
     if vk_row is None:
-        return {"line_uuid": str(line.line_uuid), "status": status,
+        return {"line_uuid": str(line.line_uuid), "status": "UNKNOWN",
                 "reason": "IntNecIN no coincide de forma unica"}
+    if not sgm_is_sent(dmz_engine, int(sgm_id)):
+        return {"line_uuid": str(line.line_uuid), "status": "UNKNOWN",
+                "reason": "SGM no confirma M_ENVIADO=S"}
     ini_id = int(vk_row["INIId"])
     if ledger["ini_id"] is not None and int(ledger["ini_id"]) != ini_id:
         return {"line_uuid": str(line.line_uuid), "status": "UNKNOWN",
