@@ -1,11 +1,11 @@
 {
     "schema_version": 2,
-    "commit": "ff6c4c0c30cfdad9a1d559b2fbf489c41255434f",
-    "indexed_at": "2026-08-31T13:57:18Z",
+    "commit": "2684c3195576303f13bed7590ea2adb15f0b3500",
+    "indexed_at": "2026-12-02T20:17:01Z",
     "project": "C-ETL-PDD",
-    "nodes": 2637,
-    "edges": 4954,
-    "original_size": 6225920,
-    "compressed_size": 1019451,
-    "compression_level": 3
+    "nodes": 7335,
+    "edges": 19198,
+    "original_size": 198377472,
+    "compressed_size": 2019453,
+    "compression_level": 9
 }

@@ -50,14 +50,18 @@ class BridgeContractTests(TestCase):
 
         def new_cursor():
             self.assertEqual(driver.timeout, 120)
+            self.assertIsNone(pool_connection.driver_connection)
             return cursor
 
         pool_connection = SimpleNamespace(
             driver_connection=driver,
             cursor=new_cursor,
-            detach=lambda: None,
             close=lambda: None,
         )
+        def detach():
+            self.assertIs(pool_connection.driver_connection, driver)
+            pool_connection.driver_connection = None
+        pool_connection.detach = detach
         engine = SimpleNamespace(raw_connection=lambda: pool_connection)
         result = sgm_bridge._remote_select(
             engine, "SELECT 1", (), {"rc", "u_id_sincro", "message"}
@@ -85,6 +89,15 @@ class BridgeContractTests(TestCase):
         self.assertNotIn("Connection Timeout", url.query)
         self.assertEqual(create_engine.call_args.kwargs["connect_args"], {"timeout": 10})
 
+    def test_sgm_datasource_must_match_prod_route(self) -> None:
+        engine = MagicMock()
+        connection = engine.connect.return_value.__enter__.return_value
+        connection.execute.return_value.scalar_one_or_none.return_value = "192.168.0.11"
+        with patch.dict("os.environ", {"PDD_BRIDGE_SGM_LINKED_SERVER": "DIARCOP001"}):
+            sgm_bridge.assert_sgm_datasource(engine, "192.168.0.11")
+            with self.assertRaisesRegex(RuntimeError, "apunta a"):
+                sgm_bridge.assert_sgm_datasource(engine, "192.168.0.12")
+
     def test_quantity_conversion_preserves_the_approved_amount(self) -> None:
         line = _line()
         sgm_bridge.validate_line(line)
@@ -107,6 +120,7 @@ class BridgeContractTests(TestCase):
             "sucursal": expected.sucursal,
             "stop_sucursal": expected.sucursal,
             "codigo_articulo": expected.articulo,
+            "c_proveedor_primario": 6295,
             "imported_quantity": expected.quantity,
             "planned_quantity": expected.quantity,
             "published_quantity": expected.quantity,
@@ -116,6 +130,8 @@ class BridgeContractTests(TestCase):
             "requested_at": expected.requested_at,
         }
 
+        parameters = {}
+
         class FakeConnection:
             def __enter__(self):
                 return self
@@ -123,7 +139,8 @@ class BridgeContractTests(TestCase):
             def __exit__(self, *_args):
                 pass
 
-            def execute(self, *_args):
+            def execute(self, _sql, params):
+                parameters.update(params)
                 return SimpleNamespace(
                     mappings=lambda: SimpleNamespace(all=lambda: [row])
                 )
@@ -134,7 +151,21 @@ class BridgeContractTests(TestCase):
         )
         self.assertEqual(issues, [])
         self.assertEqual(lines[0].units_per_package, Decimal("6"))
+        self.assertEqual(lines[0].supplier_id, 6295)
         self.assertEqual(lines[0].remote_environment, "PROD")
+        lines, issues = sgm_bridge.load_candidates(
+            engine, "PROD", "VALKIMIA", 1, None, None, "PROD", (6295,)
+        )
+        self.assertEqual(issues, [])
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(parameters["supplier_filter"], [6295])
+        lines, issues = sgm_bridge.load_candidates(
+            engine, "PROD", "VALKIMIA", 1, None, expected.line_uuid,
+            "PROD", (9014,),
+        )
+        self.assertEqual(lines, [])
+        self.assertIn("fuera de la lista", issues[0]["reason"])
+        self.assertIsNone(parameters["supplier_filter"])
         row["units_per_package"] = None
         lines, issues = sgm_bridge.load_candidates(
             engine, "TEST", "VALKIMIA", 1, None, None, "PROD"
@@ -313,9 +344,8 @@ class BridgeContractTests(TestCase):
         root = Path(__file__).resolve().parents[1]
         for filename, name in (
             ("prefect.yaml", "PDD_SGM_BRIDGE_TEST"),
-            ("prefect.dmz-bridge.yaml", "PDD_SGM_BRIDGE_TEST_TO_PROD_MANUAL"),
-            ("prefect.prod.yaml", "PDD_SGM_BRIDGE_PROD_MANUAL"),
-            ("prefect.prod.yaml", "PDD_SGM_BRIDGE_INTERVAL_PROD"),
+            ("prefect.dmz-bridge.yaml", "PDD_SGM_BRIDGE_PROD_MANUAL"),
+            ("prefect.dmz-bridge.yaml", "PDD_SGM_BRIDGE_INTERVAL_PROD"),
         ):
             config = yaml.safe_load((root / filename).read_text(encoding="utf-8"))
             deployment = next(
@@ -333,12 +363,66 @@ class BridgeContractTests(TestCase):
         config = yaml.safe_load(
             (root / "prefect.dmz-bridge.yaml").read_text(encoding="utf-8")
         )
+        self.assertFalse(any(
+            item["name"] == "PDD_SGM_BRIDGE_TEST_TO_PROD_MANUAL"
+            for item in config["deployments"]
+        ))
         deployment = config["deployments"][0]
         self.assertEqual(deployment["work_pool"]["name"], "dmz-diarco")
         self.assertEqual(
             deployment["work_pool"]["job_variables"]["env"]["PDD_BRIDGE_ENV_PATH"],
-            "E:/ETL/ETL_DIARCO/PDD/backend/.env.sgm-bridge",
+            "E:/ETL/ETL_DIARCO/PDD/backend/.env.sgm-bridge-prod",
         )
+        prod = next(item for item in config["deployments"]
+                    if item["name"] == "PDD_SGM_BRIDGE_PROD_MANUAL")
+        self.assertEqual(prod["work_pool"]["name"], "dmz-diarco")
+        self.assertEqual(
+            prod["work_pool"]["job_variables"]["env"]["PDD_BRIDGE_ENV_PATH"],
+            "E:/ETL/ETL_DIARCO/PDD/backend/.env.sgm-bridge-prod",
+        )
+        prod_env = prod["work_pool"]["job_variables"]["env"]
+        self.assertEqual(prod_env["PDD_BRIDGE_DEPLOYMENT_SOURCE_ENV"], "PROD")
+        self.assertEqual(prod_env["PDD_BRIDGE_DEPLOYMENT_REMOTE_ENV"], "PROD")
+        self.assertEqual(prod_env["PDD_BRIDGE_DEPLOYMENT_PG_HOST"], "186.158.182.127")
+        self.assertEqual(prod_env["PDD_BRIDGE_DEPLOYMENT_DMZ_HOST"], "10.54.200.92")
+        self.assertEqual(prod_env["PDD_BRIDGE_DEPLOYMENT_SGM_DATASOURCE"], "192.168.0.11")
+        linux_config = yaml.safe_load(
+            (root / "prefect.prod.yaml").read_text(encoding="utf-8")
+        )
+        self.assertFalse(any("SGM_BRIDGE" in item["name"]
+                             for item in linux_config["deployments"]))
+
+    def test_prod_supplier_scope_is_explicit_and_bounded(self) -> None:
+        from pdd_backend.flows import sgm_bridge as flow_module
+
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "ALLOWED_SUPPLIER_IDS"):
+                flow_module._allowed_supplier_ids("PROD")
+        with patch.dict("os.environ", {
+            "PDD_BRIDGE_ALLOWED_SUPPLIER_IDS": "6295,9014",
+        }, clear=True):
+            self.assertEqual(flow_module._allowed_supplier_ids("PROD"), (6295, 9014))
+        with patch.dict("os.environ", {
+            "PDD_BRIDGE_ALLOWED_SUPPLIER_IDS": "6295,6295",
+        }, clear=True):
+            with self.assertRaisesRegex(ValueError, "duplicados"):
+                flow_module._allowed_supplier_ids("PROD")
+        with patch.dict("os.environ", {
+            "PDD_BRIDGE_ALLOWED_SUPPLIER_IDS": "6295,9014",
+            "PDD_BRIDGE_SUPPLIER_LIMIT": "1",
+        }, clear=True):
+            with self.assertRaisesRegex(ValueError, "SUPPLIER_LIMIT"):
+                flow_module._allowed_supplier_ids("PROD")
+        with patch.dict("os.environ", {
+            "PDD_BRIDGE_ALLOWED_SUPPLIER_IDS": "ALL",
+        }, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "habilitacion explicita"):
+                flow_module._allowed_supplier_ids("PROD")
+        with patch.dict("os.environ", {
+            "PDD_BRIDGE_ALLOWED_SUPPLIER_IDS": "ALL",
+            "PDD_BRIDGE_ALLOW_ALL_SUPPLIERS": "true",
+        }, clear=True):
+            self.assertIsNone(flow_module._allowed_supplier_ids("PROD"))
 
     def test_preview_does_not_connect_to_dmz_or_publish(self) -> None:
         from pdd_backend.flows import sgm_bridge as flow_module
@@ -359,7 +443,7 @@ class BridgeContractTests(TestCase):
                           return_value=SimpleNamespace(info=lambda *a, **k: None)):
             result = flow_module.pdd_sgm_bridge_flow.fn(adapter_code="VALKIMIA")
         self.assertEqual(result["mode"], "PREVIEW")
-        self.assertEqual(result["route_version"], "native-article-scope-unit-20261201-r2")
+        self.assertEqual(result["route_version"], "native-article-scope-unit-20261205-r5")
         self.assertEqual(result["selected"], 1)
         self.assertEqual(result["lines"][0]["sgm_user"], "CONNEXA")
         self.assertEqual(result["lines"][0]["sgm_terminal"], _line().terminal)
@@ -379,20 +463,21 @@ class BridgeContractTests(TestCase):
                     adapter_code="VALKIMIA", execute=True
                 )
 
-    def test_test_to_prod_requires_separate_cross_environment_gate(self) -> None:
+    def test_test_to_prod_writes_are_blocked_even_if_legacy_gate_enabled(self) -> None:
         from pdd_backend.flows import sgm_bridge as flow_module
 
         enabled = {
             "PDD_BRIDGE_ENABLE_WRITES": "true",
             "PDD_BRIDGE_SGM_CALL_CONFIRMED": "true",
             "PDD_BRIDGE_NATIVE_VK_CONFIRMED": "true",
-            "PDD_BRIDGE_SGM_ENTRY_DISABLED": "true",
+            "PDD_BRIDGE_SGM_ENTRY_DISABLED": "false",
+            "PDD_BRIDGE_VKM_MANUAL_CONFLICT_HANDLING_CONFIRMED": "true",
             "PDD_BRIDGE_QUANTITY_MAPPING_CONFIRMED": "true",
             "PDD_BRIDGE_API_PUBLISHER_DISABLED": "true",
             "PDD_BRIDGE_LEGACY_RETURNS_CONFIRMED": "true",
             "PDD_BRIDGE_REMOTE_ENVIRONMENT": "PROD",
             "PDD_BRIDGE_SGM_LINKED_SERVER": "DIARCOP001",
-            "PDD_BRIDGE_ALLOW_TEST_TO_PROD": "false",
+            "PDD_BRIDGE_ALLOW_TEST_TO_PROD": "true",
         }
         with patch.dict("os.environ", enabled), \
              patch.object(flow_module.OperationalSettings, "from_env",
@@ -407,3 +492,56 @@ class BridgeContractTests(TestCase):
                     line_uuid=str(_line().line_uuid),
                     execute=True,
                 )
+
+    def test_prod_pilot_requires_one_explicit_line_before_database_access(self) -> None:
+        from pdd_backend.flows import sgm_bridge as flow_module
+
+        enabled = {
+            "PDD_BRIDGE_ALLOWED_SUPPLIER_IDS": "619,33716,14338,35060,7668",
+            "PDD_BRIDGE_DEPLOYMENT_SOURCE_ENV": "PROD",
+            "PDD_BRIDGE_DEPLOYMENT_REMOTE_ENV": "PROD",
+            "PDD_BRIDGE_DEPLOYMENT_PG_HOST": "186.158.182.127",
+            "PDD_BRIDGE_DEPLOYMENT_DMZ_HOST": "10.54.200.92",
+            "PDD_BRIDGE_DEPLOYMENT_SGM_DATASOURCE": "192.168.0.11",
+            "PDD_BRIDGE_SQL_SERVER": "10.54.200.92",
+            "PDD_BRIDGE_ENABLE_WRITES": "true",
+            "PDD_BRIDGE_SGM_CALL_CONFIRMED": "true",
+            "PDD_BRIDGE_NATIVE_VK_CONFIRMED": "true",
+            "PDD_BRIDGE_SGM_ENTRY_DISABLED": "false",
+            "PDD_BRIDGE_VKM_MANUAL_CONFLICT_HANDLING_CONFIRMED": "true",
+            "PDD_BRIDGE_QUANTITY_MAPPING_CONFIRMED": "true",
+            "PDD_BRIDGE_API_PUBLISHER_DISABLED": "true",
+            "PDD_BRIDGE_LEGACY_RETURNS_CONFIRMED": "true",
+            "PDD_BRIDGE_REMOTE_ENVIRONMENT": "PROD",
+            "PDD_BRIDGE_SGM_LINKED_SERVER": "DIARCOP001",
+        }
+        with patch.dict("os.environ", enabled, clear=True), \
+             patch.object(flow_module.OperationalSettings, "from_env",
+                          return_value=SimpleNamespace(
+                              target_environment="PROD", pg_host="186.158.182.127"
+                          )), \
+             patch.object(flow_module, "build_operational_engine",
+                          side_effect=AssertionError("No debe abrir PostgreSQL")), \
+             patch.object(flow_module, "get_run_logger",
+                          return_value=SimpleNamespace(info=lambda *a, **k: None)):
+            with self.assertRaisesRegex(RuntimeError, "Piloto PROD exige"):
+                flow_module.pdd_sgm_bridge_flow.fn(
+                    trip_uuid=str(_line().trip_uuid), execute=True,
+                )
+
+    def test_prod_deployment_rejects_test_source_before_database_access(self) -> None:
+        from pdd_backend.flows import sgm_bridge as flow_module
+
+        with patch.dict("os.environ", {
+            "PDD_BRIDGE_DEPLOYMENT_SOURCE_ENV": "PROD",
+            "PDD_BRIDGE_DEPLOYMENT_REMOTE_ENV": "PROD",
+            "PDD_BRIDGE_REMOTE_ENVIRONMENT": "PROD",
+        }, clear=True), \
+             patch.object(flow_module.OperationalSettings, "from_env",
+                          return_value=SimpleNamespace(target_environment="TEST")), \
+             patch.object(flow_module, "build_operational_engine",
+                          side_effect=AssertionError("No debe abrir PostgreSQL")), \
+             patch.object(flow_module, "get_run_logger",
+                          return_value=SimpleNamespace(info=lambda *a, **k: None)):
+            with self.assertRaisesRegex(RuntimeError, "Origen CONNEXA"):
+                flow_module.pdd_sgm_bridge_flow.fn(execute=False)

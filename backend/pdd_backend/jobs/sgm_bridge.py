@@ -21,7 +21,7 @@ from sqlalchemy import URL, Engine, create_engine, text
 
 
 BRIDGE_STATE = "PDD_BRIDGE"
-BRIDGE_ROUTE_VERSION = "native-article-scope-unit-20261201-r2"
+BRIDGE_ROUTE_VERSION = "native-article-scope-unit-20261205-r5"
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 LINKED_SERVER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 
@@ -41,6 +41,7 @@ class BridgeLine:
     uom: str
     requested_at: datetime
     remote_environment: str = "TEST"
+    supplier_id: int | None = None
 
     @property
     def terminal(self) -> str:
@@ -95,6 +96,8 @@ def validate_line(line: BridgeLine) -> None:
         raise ValueError("El puente solo admite CD 41")
     if not 1 <= line.articulo <= 999999 or not 1 <= line.sucursal <= 999:
         raise ValueError("Articulo o sucursal fuera del rango legacy")
+    if line.supplier_id is not None and line.supplier_id <= 0:
+        raise ValueError("Proveedor primario invalido")
     if line.uom != "UNIT":
         raise ValueError("El puente legacy aun no admite KG/pesables")
     if line.quantity <= 0 or line.quantity.as_tuple().exponent < -6:
@@ -121,7 +124,8 @@ SOURCE_SQL = text("""
            l.valkimia_import_line_uuid, l.imported_quantity,
            l.units_per_package,
            l.codigo_articulo, l.sucursal,
-           tl.dispatch_trip_line_uuid, tl.uom, tl.planned_quantity,
+           tl.dispatch_trip_line_uuid, tl.c_proveedor_primario,
+           tl.uom, tl.planned_quantity,
            tl.published_quantity, tl.status AS trip_line_status,
            t.dispatch_trip_uuid, t.status AS trip_status,
            p.status AS plan_status,
@@ -154,6 +158,8 @@ SOURCE_SQL = text("""
            OR t.dispatch_trip_uuid = CAST(:trip_uuid AS uuid))
       AND (CAST(:line_uuid AS uuid) IS NULL
            OR l.valkimia_import_line_uuid = CAST(:line_uuid AS uuid))
+      AND (CAST(:supplier_filter AS integer[]) IS NULL
+           OR tl.c_proveedor_primario = ANY(CAST(:supplier_filter AS integer[])))
     ORDER BY i.requested_at, i.valkimia_import_id, l.valkimia_import_line_id
     LIMIT :limit
 """)
@@ -167,12 +173,19 @@ def load_candidates(
     trip_uuid: UUID | None,
     line_uuid: UUID | None,
     remote_environment: str = "TEST",
+    allowed_supplier_ids: tuple[int, ...] | None = None,
 ) -> tuple[list[BridgeLine], list[dict[str, str]]]:
     with pg_engine.connect() as connection:
         rows = connection.execute(SOURCE_SQL, {
             "adapter_code": adapter_code,
             "trip_uuid": str(trip_uuid) if trip_uuid else None,
             "line_uuid": str(line_uuid) if line_uuid else None,
+            # Una linea explicita se lee aun si esta fuera de la lista, para
+            # informar el rechazo en vez de terminar con selected=0.
+            "supplier_filter": (
+                list(allowed_supplier_ids)
+                if allowed_supplier_ids is not None and line_uuid is None else None
+            ),
             "limit": limit,
         }).mappings().all()
     lines: list[BridgeLine] = []
@@ -206,8 +219,16 @@ def load_candidates(
                 uom=str(row["uom"]),
                 requested_at=row["requested_at"],
                 remote_environment=remote_environment,
+                supplier_id=(
+                    int(row["c_proveedor_primario"])
+                    if row["c_proveedor_primario"] is not None else None
+                ),
             )
             validate_line(line)
+            if environment == "PROD" and line.supplier_id is None:
+                raise ValueError("Proveedor primario faltante en linea aprobada")
+            if allowed_supplier_ids is not None and line.supplier_id not in allowed_supplier_ids:
+                raise ValueError("Proveedor fuera de la lista habilitada")
             lines.append(line)
         except (ValueError, TypeError, KeyError) as exc:
             issues.append({"line_uuid": line_id, "reason": str(exc)})
@@ -268,6 +289,19 @@ def preflight_dmz(engine: Engine) -> None:
         )
     ) or row["identity_indexes"] != 2:
         raise RuntimeError("Preflight DMZ incompleto: revisar base, DDL y vista VK")
+
+
+def assert_sgm_datasource(engine: Engine, expected: str) -> None:
+    """Comprueba el destino real del linked server antes de un RPC productivo."""
+    linked = linked_server_name()[1:-1]
+    with engine.connect() as connection:
+        actual = connection.execute(text("""
+            SELECT data_source FROM sys.servers WHERE name=:name
+        """), {"name": linked}).scalar_one_or_none()
+    if str(actual or "").strip().lower() != expected.strip().lower():
+        raise RuntimeError(
+            f"Linked server {linked} apunta a {actual!r}; esperado {expected!r}"
+        )
 
 
 def reserve_line(engine: Engine, line: BridgeLine) -> dict[str, Any]:
@@ -439,8 +473,12 @@ def _remote_select(engine: Engine, sql: str, params: tuple[Any, ...],
     try:
         # La llamada remota modifica autocommit/timeout; no devolver esta
         # conexion al pool para consultas SQLAlchemy posteriores.
-        connection.detach()
         driver_connection = connection.driver_connection
+        if driver_connection is None:
+            raise RuntimeError("No se obtuvo la conexion pyodbc del puente")
+        # detach() deja driver_connection inaccesible desde el proxy, pero
+        # la referencia capturada sigue valida hasta connection.close().
+        connection.detach()
         driver_connection.autocommit = True
         driver_connection.timeout = int(os.getenv(
             "PDD_BRIDGE_RPC_TIMEOUT_SECONDS", "120"
@@ -608,7 +646,7 @@ def acknowledge_pg(pg_engine: Engine, line: BridgeLine, sgm_id: int,
                    last_external_updated_at=clock_timestamp(),
                    last_polled_at=clock_timestamp(),
                    last_updated_at=clock_timestamp(),
-                   row_version=row_version+1
+                   row_version=l.row_version+1
               FROM stock_management.pdd_valkimia_import AS i
              WHERE l.valkimia_import_id=i.valkimia_import_id
                AND l.valkimia_import_line_uuid=CAST(:line_uuid AS uuid)
@@ -652,7 +690,7 @@ def acknowledge_pg(pg_engine: Engine, line: BridgeLine, sgm_id: int,
                          AND (il.external_reference IS NULL
                               OR il.external_line_reference IS NULL)
                    ) THEN 'PUBLISHED' ELSE 'PUBLISH_PENDING' END,
-                   row_version=row_version+1,
+                   row_version=t.row_version+1,
                    updated_at=clock_timestamp()
              WHERE t.dispatch_trip_uuid=CAST(:trip_uuid AS uuid)
                AND t.status IN ('APPROVED','PUBLISH_PENDING')
@@ -669,7 +707,7 @@ def acknowledge_pg(pg_engine: Engine, line: BridgeLine, sgm_id: int,
                          AND (il.external_reference IS NULL
                               OR il.external_line_reference IS NULL)
                    ) THEN 'PUBLISHED' ELSE 'PARTIALLY_PUBLISHED' END,
-                   row_version=row_version+1,
+                   row_version=p.row_version+1,
                    updated_at=clock_timestamp()
               FROM stock_management.pdd_dispatch_trip AS current_trip
              WHERE current_trip.dispatch_trip_uuid=CAST(:trip_uuid AS uuid)

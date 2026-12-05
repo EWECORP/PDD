@@ -133,6 +133,8 @@ env.bak/
 venv.bak/
 backend/.env
 backend/.env.sgm-bridge
+/.env.sgm-bridge-prod
+/backend/.env.sgm-bridge-prod
 
 # Datos Locales
 data/

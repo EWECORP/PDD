@@ -1,6 +1,7 @@
 -- Recuperacion puntual del fallo ANTES de cursor.execute en la corrida
 -- Prefect 9d162bc0-c0df-4f41-a625-5898a61c4686.
--- Ejecutar en data-sync PROD SOLO despues de copiar el codigo r2 al worker.
+-- Ejecutar en data-sync PROD SOLO despues de verificar r3 y RPC_RUNTIME_OK
+-- en el worker, y de repetir el preflight de solo lectura.
 -- Este script MODIFICA una fila del ledger. No invoca altas SGM/VK.
 IF DB_NAME() <> N'data-sync'
     THROW 51060, 'PDD bridge: conectar primero a data-sync PROD', 1;

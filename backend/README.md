@@ -238,10 +238,21 @@ en `America/Argentina/Buenos_Aires`.
 
 El deployment `PDD_SGM_BRIDGE_TEST` agrega un camino temporal de envio de
 importaciones PDD a SGM/Valkimia. Comienza en vista previa (`execute=false`),
-con una linea por corrida y schedule inactivo. Produccion tiene
-`PDD_SGM_BRIDGE_PROD_MANUAL` y un intervalo productivo desactivado. Ver
+con una linea por corrida y schedule inactivo. Los deployments del puente
+`PDD_SGM_BRIDGE_PROD_MANUAL` y `PDD_SGM_BRIDGE_INTERVAL_PROD` se definen en
+`prefect.dmz-bridge.yaml` para el worker DMZ, con un archivo de entorno PROD
+independiente y el intervalo desactivado. La publicacion PROD exige una lista
+explicita de proveedores; el piloto limita cada ejecucion a una linea. El
+runtime rechaza escrituras TEST a SGM PROD y exige la ruta CONNEXA PROD a
+SGM PROD fijada en el deployment. Desactivar el deployment historico
+`PDD_SGM_BRIDGE_TEST_TO_PROD_MANUAL` registrado en Prefect, ya retirado del
+YAML. Ver
 [`documentacion/27_puente_prefect_controlado_connexa_sgm_valkimia_20261130.md`](../documentacion/27_puente_prefect_controlado_connexa_sgm_valkimia_20261130.md)
-para preflight, DDL DMZ, variables, piloto y recuperacion.
+para preflight, DDL DMZ y recuperacion, y
+[`documentacion/29_piloto_proveedores_puente_sgm_prod_20261205.md`](../documentacion/29_piloto_proveedores_puente_sgm_prod_20261205.md)
+para la ruta y el piloto de proveedores. El estado de instalacion, IDs de
+Prefect y comandos para retomar el lunes estan en
+[`documentacion/30_traspaso_piloto_puente_sgm_prod_20261205.md`](../documentacion/30_traspaso_piloto_puente_sgm_prod_20261205.md).
 
 Producción no se despliega con ese archivo. `prefect.prod.yaml` contiene
 exclusivamente deployments con sufijo `_PROD`, usa la cola existente `pdd` y
