@@ -1,8 +1,8 @@
-# Piloto gradual del puente CONNEXA PROD → SGM → Valkimia
+# Propuesta histórica de piloto por proveedores del puente CONNEXA PROD → SGM
 
-**Fecha:** 2026-12-05. **Estado al cierre:** hotfix r5 instalado en el worker DMZ, preflight PROD→PROD aprobado y deployment manual registrado; primera vista previa completada con cero líneas. Sin escrituras desde CONNEXA PROD. Ver el [traspaso para el lunes](30_traspaso_piloto_puente_sgm_prod_20261205.md).
+**Fecha:** 2026-12-05. **Sustituida el 06/12/2026:** el usuario decidió que el alcance del piloto sea el viaje aprobado y sus destinos, sin filtrar proveedores. Las listas, controles y pasos de ampliación por proveedor de este documento quedan como antecedente. El estado vigente y los pasos para el lunes están en el [traspaso actualizado](30_traspaso_piloto_puente_sgm_prod_20261205.md). No hubo escrituras desde CONNEXA PROD al cierre del 05/12.
 
-## Alcance elegido
+## Alcance originalmente propuesto (sustituido)
 
 El piloto inicial contempla cinco códigos de proveedor SGM confirmados por el usuario. La selección del puente se hace por `stock_management.pdd_dispatch_trip_line.c_proveedor_primario` de la línea aprobada, no por el nombre del proveedor ni por el comprador. El catálogo `src.m_9_compradores` identifica a Carolina Tavernise (`ctavernise`) como comprador 209.
 

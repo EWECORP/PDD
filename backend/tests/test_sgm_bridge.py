@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -31,6 +32,48 @@ def _line(*, quantity: str = "48", factor: str = "6", uom: str = "UNIT") -> sgm_
 
 
 class BridgeContractTests(TestCase):
+    def test_trip_package_validates_every_line_before_publication(self) -> None:
+        trip = UUID("22222222-2222-4222-8222-222222222222")
+        base = {
+            "trip_status": "PUBLISH_PENDING", "plan_status": "PARTIALLY_PUBLISHED",
+            "dispatch_trip_stop_id": 8, "stop_sucursal": 12,
+            "c_proveedor_primario": None, "sucursal": 12, "uom": "UNIT",
+            "planned_quantity": Decimal("12"), "published_quantity": Decimal("12"),
+            "imported_quantity": Decimal("12"), "units_per_package": Decimal("6"),
+            "import_status": "PENDING", "adapter_code": "VALKIMIA",
+            "origin_cd": 41, "requested_at": _line().requested_at,
+            "import_trip_id": 7, "dispatch_trip_id": 7, "import_stop_id": 8,
+            "valkimia_import_uuid": UUID("11111111-1111-4111-8111-111111111111"),
+        }
+        confirmed = dict(base,
+            dispatch_trip_line_uuid=UUID("55555555-5555-4555-8555-555555555555"),
+            valkimia_import_line_uuid=UUID("44444444-4444-4444-8444-444444444444"),
+            codigo_articulo=62047, trip_line_status="PUBLISHED",
+            external_reference="10346451", external_line_reference="167154918",
+        )
+        pending = dict(base,
+            dispatch_trip_line_uuid=UUID("66666666-6666-4666-8666-666666666666"),
+            valkimia_import_line_uuid=UUID("77777777-7777-4777-8777-777777777777"),
+            codigo_articulo=62048, trip_line_status="PUBLISH_PENDING",
+            external_reference=None, external_line_reference=None,
+        )
+        engine = MagicMock()
+        rows = engine.connect.return_value.__enter__.return_value.execute.return_value.mappings.return_value
+        rows.all.return_value = [confirmed, pending]
+        package = sgm_bridge.load_trip_package(engine, trip, "PROD", None, 1000)
+        self.assertEqual((package.total_lines, package.confirmed_lines), (2, 1))
+        self.assertEqual(len(package.pending_lines), 1)
+        self.assertEqual(package.issues, ())
+
+        rows.all.return_value = [confirmed, dict(pending, valkimia_import_uuid=None)]
+        blocked = sgm_bridge.load_trip_package(engine, trip, "PROD", None, 1000)
+        self.assertEqual(len(blocked.issues), 1)
+        self.assertIn("sin importacion", blocked.issues[0]["reason"])
+
+        rows.all.return_value = [confirmed, pending]
+        oversized = sgm_bridge.load_trip_package(engine, trip, "PROD", None, 1)
+        self.assertIn("supera max_lines", oversized.issues[0]["reason"])
+
     def test_remote_call_sets_query_timeout_on_driver_connection(self) -> None:
         class CursorWithoutTimeout:
             __slots__ = ("description", "executed")
@@ -345,14 +388,16 @@ class BridgeContractTests(TestCase):
         for filename, name in (
             ("prefect.yaml", "PDD_SGM_BRIDGE_TEST"),
             ("prefect.dmz-bridge.yaml", "PDD_SGM_BRIDGE_PROD_MANUAL"),
-            ("prefect.dmz-bridge.yaml", "PDD_SGM_BRIDGE_INTERVAL_PROD"),
         ):
             config = yaml.safe_load((root / filename).read_text(encoding="utf-8"))
             deployment = next(
                 item for item in config["deployments"] if item["name"] == name
             )
             self.assertFalse(deployment["parameters"]["execute"])
-            self.assertEqual(deployment["parameters"]["max_lines"], 1)
+            self.assertEqual(
+                deployment["parameters"]["max_lines"],
+                1000 if name == "PDD_SGM_BRIDGE_PROD_MANUAL" else 1,
+            )
             self.assertEqual(deployment["parameters"]["adapter_code"], "VALKIMIA")
             self.assertFalse(any(
                 schedule["active"] for schedule in deployment.get("schedules", [])
@@ -443,7 +488,7 @@ class BridgeContractTests(TestCase):
                           return_value=SimpleNamespace(info=lambda *a, **k: None)):
             result = flow_module.pdd_sgm_bridge_flow.fn(adapter_code="VALKIMIA")
         self.assertEqual(result["mode"], "PREVIEW")
-        self.assertEqual(result["route_version"], "native-article-scope-unit-20261205-r5")
+        self.assertEqual(result["route_version"], "trip-package-20261206-r6")
         self.assertEqual(result["selected"], 1)
         self.assertEqual(result["lines"][0]["sgm_user"], "CONNEXA")
         self.assertEqual(result["lines"][0]["sgm_terminal"], _line().terminal)
@@ -493,7 +538,7 @@ class BridgeContractTests(TestCase):
                     execute=True,
                 )
 
-    def test_prod_pilot_requires_one_explicit_line_before_database_access(self) -> None:
+    def test_prod_package_requires_gate_before_database_access(self) -> None:
         from pdd_backend.flows import sgm_bridge as flow_module
 
         enabled = {
@@ -524,10 +569,101 @@ class BridgeContractTests(TestCase):
                           side_effect=AssertionError("No debe abrir PostgreSQL")), \
              patch.object(flow_module, "get_run_logger",
                           return_value=SimpleNamespace(info=lambda *a, **k: None)):
-            with self.assertRaisesRegex(RuntimeError, "Piloto PROD exige"):
+            with self.assertRaisesRegex(RuntimeError, "ALLOW_TRIP_PACKAGE_PROD"):
                 flow_module.pdd_sgm_bridge_flow.fn(
                     trip_uuid=str(_line().trip_uuid), execute=True,
                 )
+
+    def test_prod_preview_reports_full_trip_without_dmz_connection(self) -> None:
+        from pdd_backend.flows import sgm_bridge as flow_module
+
+        trip = _line().trip_uuid
+        settings = {
+            "PDD_BRIDGE_ALLOWED_SUPPLIER_IDS": "ALL",
+            "PDD_BRIDGE_ALLOW_ALL_SUPPLIERS": "true",
+            "PDD_BRIDGE_DEPLOYMENT_SOURCE_ENV": "PROD",
+            "PDD_BRIDGE_DEPLOYMENT_REMOTE_ENV": "PROD",
+            "PDD_BRIDGE_DEPLOYMENT_PG_HOST": "186.158.182.127",
+            "PDD_BRIDGE_DEPLOYMENT_DMZ_HOST": "10.54.200.92",
+            "PDD_BRIDGE_DEPLOYMENT_SGM_DATASOURCE": "192.168.0.11",
+            "PDD_BRIDGE_SQL_SERVER": "10.54.200.92",
+            "PDD_BRIDGE_REMOTE_ENVIRONMENT": "PROD",
+        }
+        engine = MagicMock()
+        package = sgm_bridge.TripPackage(
+            trip_uuid=trip, trip_status="APPROVED", total_lines=3,
+            confirmed_lines=0, pending_lines=(_line(), _line()),
+            issues=({"line_uuid": "third", "reason": "sin importacion"},),
+        )
+        with patch.dict("os.environ", settings, clear=True), \
+             patch.object(flow_module.OperationalSettings, "from_env",
+                          return_value=SimpleNamespace(
+                              target_environment="PROD", pg_host="186.158.182.127"
+                          )), \
+             patch.object(flow_module, "build_operational_engine", return_value=engine), \
+             patch.object(flow_module, "load_trip_package", return_value=package), \
+             patch.object(flow_module, "build_dmz_engine",
+                          side_effect=AssertionError("DMZ no debe abrirse")), \
+             patch.object(flow_module, "get_run_logger",
+                          return_value=SimpleNamespace(info=lambda *a, **k: None)):
+            result = flow_module.pdd_sgm_bridge_flow.fn(
+                trip_uuid=str(trip), max_lines=1000, execute=False,
+            )
+        self.assertEqual(result["trip_line_count"], 3)
+        self.assertEqual(result["package_status"], "BLOCKED")
+        self.assertEqual(result["selected"], 2)
+        self.assertEqual(len(result["issues"]), 1)
+
+    def test_prod_package_remote_conflict_stops_before_any_line_write(self) -> None:
+        from pdd_backend.flows import sgm_bridge as flow_module
+
+        trip = _line().trip_uuid
+        settings = {
+            "PDD_BRIDGE_ALLOWED_SUPPLIER_IDS": "ALL",
+            "PDD_BRIDGE_ALLOW_ALL_SUPPLIERS": "true",
+            "PDD_BRIDGE_DEPLOYMENT_SOURCE_ENV": "PROD",
+            "PDD_BRIDGE_DEPLOYMENT_REMOTE_ENV": "PROD",
+            "PDD_BRIDGE_DEPLOYMENT_PG_HOST": "186.158.182.127",
+            "PDD_BRIDGE_DEPLOYMENT_DMZ_HOST": "10.54.200.92",
+            "PDD_BRIDGE_DEPLOYMENT_SGM_DATASOURCE": "192.168.0.11",
+            "PDD_BRIDGE_SQL_SERVER": "10.54.200.92",
+            "PDD_BRIDGE_REMOTE_ENVIRONMENT": "PROD",
+            "PDD_BRIDGE_SGM_LINKED_SERVER": "DIARCOP001",
+            "PDD_BRIDGE_ENABLE_WRITES": "true",
+            "PDD_BRIDGE_ALLOW_TRIP_PACKAGE_PROD": "true",
+            "PDD_BRIDGE_SGM_CALL_CONFIRMED": "true",
+            "PDD_BRIDGE_NATIVE_VK_CONFIRMED": "true",
+            "PDD_BRIDGE_VKM_MANUAL_CONFLICT_HANDLING_CONFIRMED": "true",
+            "PDD_BRIDGE_QUANTITY_MAPPING_CONFIRMED": "true",
+            "PDD_BRIDGE_API_PUBLISHER_DISABLED": "true",
+            "PDD_BRIDGE_LEGACY_RETURNS_CONFIRMED": "true",
+        }
+        package = sgm_bridge.TripPackage(
+            trip_uuid=trip, trip_status="APPROVED", total_lines=1,
+            confirmed_lines=0, pending_lines=(_line(),), issues=(),
+        )
+        with patch.dict("os.environ", settings, clear=True), \
+             patch.object(flow_module.OperationalSettings, "from_env",
+                          return_value=SimpleNamespace(
+                              target_environment="PROD", pg_host="186.158.182.127"
+                          )), \
+             patch.object(flow_module, "build_operational_engine", return_value=MagicMock()), \
+             patch.object(flow_module, "build_dmz_engine", return_value=MagicMock()), \
+             patch.object(flow_module, "trip_execution_lock", return_value=nullcontext()), \
+             patch.object(flow_module, "load_trip_package", return_value=package), \
+             patch.object(flow_module, "preflight_dmz"), \
+             patch.object(flow_module, "assert_sgm_datasource"), \
+             patch.object(flow_module, "bridge_line_status", return_value=None), \
+             patch.object(flow_module, "assert_no_pending_article",
+                          side_effect=RuntimeError("articulo competidor")), \
+             patch.object(flow_module, "process_line") as process, \
+             patch.object(flow_module, "get_run_logger",
+                          return_value=SimpleNamespace(info=lambda *a, **k: None)):
+            with self.assertRaisesRegex(RuntimeError, "Paquete bloqueado antes"):
+                flow_module.pdd_sgm_bridge_flow.fn(
+                    trip_uuid=str(trip), max_lines=1000, execute=True,
+                )
+        process.assert_not_called()
 
     def test_prod_deployment_rejects_test_source_before_database_access(self) -> None:
         from pdd_backend.flows import sgm_bridge as flow_module

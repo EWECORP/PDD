@@ -10,10 +10,11 @@ import hashlib
 import json
 import os
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Iterator
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -21,7 +22,7 @@ from sqlalchemy import URL, Engine, create_engine, text
 
 
 BRIDGE_STATE = "PDD_BRIDGE"
-BRIDGE_ROUTE_VERSION = "native-article-scope-unit-20261205-r5"
+BRIDGE_ROUTE_VERSION = "trip-package-20261206-r6"
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 LINKED_SERVER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 
@@ -75,6 +76,16 @@ class BridgeLine:
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
+
+
+@dataclass(frozen=True)
+class TripPackage:
+    trip_uuid: UUID
+    trip_status: str | None
+    total_lines: int
+    confirmed_lines: int
+    pending_lines: tuple[BridgeLine, ...]
+    issues: tuple[dict[str, str], ...]
 
 
 def _decimal(value: Any, field: str) -> Decimal:
@@ -163,6 +174,177 @@ SOURCE_SQL = text("""
     ORDER BY i.requested_at, i.valkimia_import_id, l.valkimia_import_line_id
     LIMIT :limit
 """)
+
+
+TRIP_PACKAGE_SQL = text("""
+    SELECT t.dispatch_trip_uuid, t.status AS trip_status,
+           p.status AS plan_status,
+           tl.dispatch_trip_line_uuid, tl.dispatch_trip_stop_id,
+           tl.c_proveedor_primario, tl.codigo_articulo, tl.sucursal,
+           tl.uom, tl.planned_quantity, tl.published_quantity,
+           tl.status AS trip_line_status,
+           s.sucursal AS stop_sucursal,
+           l.valkimia_import_line_uuid, l.imported_quantity,
+           l.units_per_package, l.external_reference,
+           l.external_line_reference,
+           i.valkimia_import_uuid, i.status AS import_status,
+           i.adapter_code, i.origin_cd, i.requested_at,
+           i.dispatch_trip_id AS import_trip_id,
+           i.dispatch_trip_stop_id AS import_stop_id,
+           t.dispatch_trip_id
+    FROM stock_management.pdd_dispatch_trip AS t
+    JOIN stock_management.pdd_dispatch_plan AS p
+      ON p.dispatch_plan_id = t.dispatch_plan_id
+    JOIN stock_management.pdd_dispatch_trip_line AS tl
+      ON tl.dispatch_trip_id = t.dispatch_trip_id
+    LEFT JOIN stock_management.pdd_dispatch_trip_stop AS s
+      ON s.dispatch_trip_stop_id = tl.dispatch_trip_stop_id
+    LEFT JOIN stock_management.pdd_valkimia_import_line AS l
+      ON l.dispatch_trip_line_id = tl.dispatch_trip_line_id
+    LEFT JOIN stock_management.pdd_valkimia_import AS i
+      ON i.valkimia_import_id = l.valkimia_import_id
+    WHERE t.dispatch_trip_uuid = CAST(:trip_uuid AS uuid)
+    ORDER BY tl.dispatch_trip_line_id
+""")
+
+
+def load_trip_package(
+    pg_engine: Engine,
+    trip_uuid: UUID,
+    remote_environment: str,
+    allowed_supplier_ids: tuple[int, ...] | None,
+    max_lines: int,
+    inspected_line_uuid: UUID | None = None,
+) -> TripPackage:
+    """Valida el viaje completo antes de cualquier alta remota."""
+    with pg_engine.connect() as connection:
+        rows = connection.execute(
+            TRIP_PACKAGE_SQL, {"trip_uuid": str(trip_uuid)}
+        ).mappings().all()
+    issues: list[dict[str, str]] = []
+    pending: list[BridgeLine] = []
+    confirmed = 0
+    seen_pairs: set[tuple[int, int]] = set()
+    found_inspected_line = inspected_line_uuid is None
+    if not rows:
+        issues.append({"line_uuid": "", "reason": "Viaje sin lineas o inexistente"})
+    if len(rows) > max_lines:
+        issues.append({
+            "line_uuid": "",
+            "reason": f"Viaje con {len(rows)} lineas supera max_lines={max_lines}",
+        })
+    for row in rows:
+        line_id = str(row["valkimia_import_line_uuid"] or "")
+        label = line_id or str(row["dispatch_trip_line_uuid"])
+        if inspected_line_uuid is not None and line_id == str(inspected_line_uuid):
+            found_inspected_line = True
+        try:
+            pair = (int(row["sucursal"]), int(row["codigo_articulo"]))
+            if pair in seen_pairs:
+                raise ValueError("Viaje contiene articulo/sucursal repetido")
+            seen_pairs.add(pair)
+            if row["valkimia_import_line_uuid"] is None or row["valkimia_import_uuid"] is None:
+                raise ValueError("Linea del viaje sin importacion Valkimia")
+            if row["stop_sucursal"] is None:
+                raise ValueError("Linea del viaje sin parada valida")
+            if row["adapter_code"] != "VALKIMIA":
+                raise ValueError("Importacion con adapter distinto de VALKIMIA")
+            if row["import_trip_id"] != row["dispatch_trip_id"]:
+                raise ValueError("Importacion vinculada a otro viaje")
+            if (row["import_stop_id"] is not None
+                    and row["import_stop_id"] != row["dispatch_trip_stop_id"]):
+                raise ValueError("Importacion vinculada a otra parada")
+            if row["sucursal"] != row["stop_sucursal"]:
+                raise ValueError("Sucursal de linea y parada difieren")
+            if _decimal(row["imported_quantity"], "imported_quantity") != _decimal(row["planned_quantity"], "planned_quantity"):
+                raise ValueError("Cantidad importada difiere de la linea aprobada")
+            line = BridgeLine(
+                environment="PROD",
+                import_uuid=UUID(str(row["valkimia_import_uuid"])),
+                line_uuid=UUID(line_id),
+                trip_uuid=trip_uuid,
+                trip_line_uuid=UUID(str(row["dispatch_trip_line_uuid"])),
+                origin_cd=int(row["origin_cd"]),
+                sucursal=int(row["sucursal"]),
+                articulo=int(row["codigo_articulo"]),
+                quantity=_decimal(row["imported_quantity"], "imported_quantity"),
+                units_per_package=_decimal(row["units_per_package"], "units_per_package"),
+                uom=str(row["uom"]),
+                requested_at=row["requested_at"],
+                remote_environment=remote_environment,
+                supplier_id=(
+                    int(row["c_proveedor_primario"])
+                    if row["c_proveedor_primario"] is not None else None
+                ),
+            )
+            validate_line(line)
+            if allowed_supplier_ids is not None and line.supplier_id not in allowed_supplier_ids:
+                raise ValueError("Proveedor fuera de la lista habilitada")
+            references = (
+                row["external_reference"] is not None,
+                row["external_line_reference"] is not None,
+            )
+            published = _decimal(row["published_quantity"], "published_quantity")
+            planned = _decimal(row["planned_quantity"], "planned_quantity")
+            if references == (True, True):
+                if row["trip_line_status"] != "PUBLISHED" or published != planned:
+                    raise ValueError("Linea con IDs externos pero estado/cantidad no publicados")
+                confirmed += 1
+                continue
+            if references != (False, False):
+                raise ValueError("Linea con una sola referencia externa")
+            if row["import_status"] != "PENDING":
+                raise ValueError("Importacion pendiente de envio no esta PENDING")
+            if row["trip_status"] not in {"APPROVED", "PUBLISH_PENDING"}:
+                raise ValueError("Viaje pendiente de envio no esta aprobado")
+            if row["plan_status"] not in {"APPROVED", "PARTIALLY_PUBLISHED"}:
+                raise ValueError("Plan pendiente de envio no esta aprobado")
+            if not (
+                (published == 0 and row["trip_line_status"] in {"RESERVED", "PUBLISH_PENDING"})
+                or (published == planned and row["trip_line_status"] == "PUBLISH_PENDING")
+            ):
+                raise ValueError("Cantidad o estado de linea no publicable")
+            pending.append(line)
+        except (ValueError, TypeError, KeyError) as exc:
+            issues.append({"line_uuid": label, "reason": str(exc)})
+    if not found_inspected_line:
+        issues.append({
+            "line_uuid": str(inspected_line_uuid),
+            "reason": "La linea inspeccionada no pertenece al viaje",
+        })
+    if rows and confirmed == len(rows) and rows[0]["trip_status"] != "PUBLISHED":
+        issues.append({
+            "line_uuid": "",
+            "reason": "Todas las lineas tienen IDs pero el viaje no esta PUBLISHED",
+        })
+    return TripPackage(
+        trip_uuid=trip_uuid,
+        trip_status=str(rows[0]["trip_status"]) if rows else None,
+        total_lines=len(rows),
+        confirmed_lines=confirmed,
+        pending_lines=tuple(pending),
+        issues=tuple(issues),
+    )
+
+
+@contextmanager
+def trip_execution_lock(pg_engine: Engine, trip_uuid: UUID) -> Iterator[None]:
+    """Impide dos corridas del puente sobre el mismo viaje en paralelo."""
+    params = {"trip_uuid": str(trip_uuid)}
+    with pg_engine.connect() as connection:
+        acquired = connection.scalar(text("""
+            SELECT pg_try_advisory_lock(741205, hashtext(:trip_uuid))
+        """), params)
+        connection.commit()
+        if not acquired:
+            raise RuntimeError("Otro envio del mismo viaje sigue en ejecucion")
+        try:
+            yield
+        finally:
+            connection.scalar(text("""
+                SELECT pg_advisory_unlock(741205, hashtext(:trip_uuid))
+            """), params)
+            connection.commit()
 
 
 def load_candidates(

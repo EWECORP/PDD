@@ -8,47 +8,18 @@ pull:
 deployments:
   - name: PDD_SGM_BRIDGE_PROD_MANUAL
     entrypoint: pdd_backend/flows/sgm_bridge.py:pdd_sgm_bridge_flow
-    description: Puente desde CONNEXA PROD con lista de proveedores; manual y preview por defecto.
+    description: Publicacion manual del paquete completo de un viaje CONNEXA PROD; preview por defecto.
     parameters:
       adapter_code: VALKIMIA
       execute: false
       reconcile_only: false
-      max_lines: 1
+      max_lines: 1000
     tags:
       - pdd
       - prod
       - sgm-bridge
       - manual
-    work_pool:
-      name: dmz-diarco
-      work_queue_name: default
-      job_variables:
-        env:
-          PDD_BRIDGE_ENV_PATH: E:/ETL/ETL_DIARCO/PDD/backend/.env.sgm-bridge-prod
-          PDD_BRIDGE_DEPLOYMENT_SOURCE_ENV: PROD
-          PDD_BRIDGE_DEPLOYMENT_REMOTE_ENV: PROD
-          PDD_BRIDGE_DEPLOYMENT_PG_HOST: 186.158.182.127
-          PDD_BRIDGE_DEPLOYMENT_DMZ_HOST: 10.54.200.92
-          PDD_BRIDGE_DEPLOYMENT_SGM_DATASOURCE: 192.168.0.11
-
-  - name: PDD_SGM_BRIDGE_INTERVAL_PROD
-    entrypoint: pdd_backend/flows/sgm_bridge.py:pdd_sgm_bridge_flow
-    description: Intervalo PROD desactivado; requiere conciliacion de backlog y aislamiento SGM.
-    parameters:
-      adapter_code: VALKIMIA
-      execute: false
-      reconcile_only: false
-      max_lines: 1
-    schedules:
-      - cron: "*/30 * * * *"
-        timezone: America/Argentina/Buenos_Aires
-        slug: pdd-sgm-bridge-prod-30min
-        active: false
-    tags:
-      - pdd
-      - prod
-      - sgm-bridge
-      - controlled
+      - trip-package
     work_pool:
       name: dmz-diarco
       work_queue_name: default

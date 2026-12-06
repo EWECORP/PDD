@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import ExitStack
 from pathlib import Path
 from uuid import UUID
 
@@ -13,12 +14,16 @@ from pdd_backend.config import OperationalSettings
 from pdd_backend.db import build_operational_engine
 from pdd_backend.jobs.sgm_bridge import (
     BRIDGE_ROUTE_VERSION,
+    assert_no_pending_article,
     assert_sgm_datasource,
+    bridge_line_status,
     build_dmz_engine,
     load_candidates,
+    load_trip_package,
     preflight_dmz,
     process_line,
     reconcile_line,
+    trip_execution_lock,
 )
 
 
@@ -88,8 +93,8 @@ def pdd_sgm_bridge_flow(
         )
     }
     _load_bridge_environment()
-    if not 1 <= max_lines <= 20:
-        raise ValueError("max_lines debe estar entre 1 y 20")
+    if not 1 <= max_lines <= 1000:
+        raise ValueError("max_lines debe estar entre 1 y 1000")
     if execute and reconcile_only:
         raise ValueError("execute y reconcile_only son excluyentes")
     trip_id = UUID(trip_uuid) if trip_uuid else None
@@ -100,6 +105,8 @@ def pdd_sgm_bridge_flow(
 
     settings = OperationalSettings.from_env()
     environment = settings.target_environment
+    if environment != "PROD" and max_lines > 20:
+        raise ValueError("Fuera de PROD max_lines no puede superar 20")
     allowed_supplier_ids = _allowed_supplier_ids(environment)
     remote_environment = os.getenv(
         "PDD_BRIDGE_REMOTE_ENVIRONMENT", environment
@@ -113,6 +120,8 @@ def pdd_sgm_bridge_flow(
             and deployment_route["PDD_BRIDGE_DEPLOYMENT_REMOTE_ENV"] != remote_environment):
         raise RuntimeError("Destino SGM distinto del deployment")
     if environment == "PROD":
+        if trip_id is None:
+            raise RuntimeError("El puente PROD requiere trip_uuid explicito")
         if (deployment_route["PDD_BRIDGE_DEPLOYMENT_SOURCE_ENV"] != "PROD"
                 or deployment_route["PDD_BRIDGE_DEPLOYMENT_REMOTE_ENV"] != "PROD"
                 or remote_environment != "PROD"):
@@ -161,40 +170,48 @@ def pdd_sgm_bridge_flow(
             )
         if not os.getenv("PDD_BRIDGE_SGM_LINKED_SERVER"):
             raise RuntimeError("Informar linked server SGM validado para este ambiente")
-        if environment == "PROD" and not _enabled("PDD_BRIDGE_ALLOW_BATCH_PROD"):
-            if trip_id is None or line_id is None or max_lines != 1:
+        if environment == "PROD":
+            if line_id is not None:
                 raise RuntimeError(
-                    "Piloto PROD exige trip_uuid, line_uuid y max_lines=1; "
-                    "lotes requieren PDD_BRIDGE_ALLOW_BATCH_PROD=true"
+                    "PROD publica el viaje completo: omitir line_uuid en execute"
                 )
-        if environment == "PROD" and trip_id is None:
-            if not _enabled("PDD_BRIDGE_ALLOW_UNSCOPED_PROD"):
+            if not _enabled("PDD_BRIDGE_ALLOW_TRIP_PACKAGE_PROD"):
                 raise RuntimeError(
-                    "PROD exige trip_uuid; el intervalo necesita habilitar "
-                    "PDD_BRIDGE_ALLOW_UNSCOPED_PROD tras el piloto"
+                    "El envio del viaje completo requiere "
+                    "PDD_BRIDGE_ALLOW_TRIP_PACKAGE_PROD=true"
                 )
-            if max_lines > 5:
-                raise RuntimeError("El intervalo PROD admite como maximo 5 lineas")
     if reconcile_only and line_id is None:
         raise RuntimeError("La conciliacion manual exige line_uuid explicito")
 
     pg_engine = build_operational_engine(settings)
     dmz_engine = None
+    stack = ExitStack()
     try:
-        lines, issues = load_candidates(
-            pg_engine, environment, source_adapter, max_lines,
-            trip_id, line_id, remote_environment, allowed_supplier_ids,
-        )
-        seen_pairs: set[tuple[int, int, int]] = set()
-        for line in lines:
-            pair = (line.origin_cd, line.sucursal, line.articulo)
-            if pair in seen_pairs:
-                issues.append({
-                    "line_uuid": str(line.line_uuid),
-                    "reason": "El lote contiene dos lineas del mismo articulo/sucursal; "
-                              "SGM podria consolidarlas",
-                })
-            seen_pairs.add(pair)
+        if environment == "PROD" and execute:
+            stack.enter_context(trip_execution_lock(pg_engine, trip_id))
+        package = None
+        if environment == "PROD" and not reconcile_only:
+            package = load_trip_package(
+                pg_engine, trip_id, remote_environment, allowed_supplier_ids,
+                max_lines, line_id,
+            )
+            lines = list(package.pending_lines)
+            issues = list(package.issues)
+        else:
+            lines, issues = load_candidates(
+                pg_engine, environment, source_adapter, max_lines,
+                trip_id, line_id, remote_environment, allowed_supplier_ids,
+            )
+            seen_pairs: set[tuple[int, int, int]] = set()
+            for line in lines:
+                pair = (line.origin_cd, line.sucursal, line.articulo)
+                if pair in seen_pairs:
+                    issues.append({
+                        "line_uuid": str(line.line_uuid),
+                        "reason": "El lote contiene dos lineas del mismo articulo/sucursal; "
+                                  "SGM podria consolidarlas",
+                    })
+                seen_pairs.add(pair)
         result = {
             "route_version": BRIDGE_ROUTE_VERSION,
             "environment": environment,
@@ -206,6 +223,13 @@ def pdd_sgm_bridge_flow(
                 if allowed_supplier_ids is not None else "ALL" if environment == "PROD" else "UNRESTRICTED_TEST"
             ),
             "selected": len(lines),
+            "trip_line_count": package.total_lines if package else None,
+            "already_confirmed": package.confirmed_lines if package else None,
+            "package_status": (
+                "BLOCKED" if package and issues else
+                "PUBLISHED" if package and not lines else
+                "READY" if package else None
+            ),
             "issues": issues,
             "lines": [
                 {
@@ -226,9 +250,11 @@ def pdd_sgm_bridge_flow(
             "outcomes": [],
         }
         logger.info(
-            "Puente %s version=%s: ambiente=%s, importaciones=%s, lineas=%s, incidencias=%s",
-            result["mode"], BRIDGE_ROUTE_VERSION, environment,
-            source_adapter, len(lines), len(issues),
+            "Puente %s version=%s: ambiente=%s, viaje=%s, total=%s, "
+            "confirmadas=%s, pendientes=%s, incidencias=%s, paquete=%s",
+            result["mode"], BRIDGE_ROUTE_VERSION, environment, trip_id,
+            result["trip_line_count"], result["already_confirmed"],
+            len(lines), len(issues), result["package_status"],
         )
         if not execute and not reconcile_only:
             return result
@@ -244,6 +270,28 @@ def pdd_sgm_bridge_flow(
                 dmz_engine,
                 deployment_route["PDD_BRIDGE_DEPLOYMENT_SGM_DATASOURCE"],
             )
+        if environment == "PROD" and execute:
+            remote_issues = []
+            for line in lines:
+                ledger = bridge_line_status(dmz_engine, line)
+                status = str(ledger["status"]) if ledger else None
+                if status in {"UNKNOWN", "SGM_CALLING", "VK_CALLING"}:
+                    remote_issues.append({
+                        "line_uuid": str(line.line_uuid),
+                        "reason": f"Ledger remoto ambiguo: {status}",
+                    })
+                elif status in {None, "RESERVED"}:
+                    try:
+                        assert_no_pending_article(dmz_engine, line)
+                    except Exception as exc:
+                        remote_issues.append({
+                            "line_uuid": str(line.line_uuid),
+                            "reason": f"Preflight SGM: {exc}",
+                        })
+            if remote_issues:
+                raise RuntimeError(
+                    f"Paquete bloqueado antes del primer alta: {remote_issues}"
+                )
         for line in lines:
             outcome = (
                 reconcile_line(dmz_engine, pg_engine, line)
@@ -261,8 +309,30 @@ def pdd_sgm_bridge_flow(
                     f"{outcome.get('reason', '')}; consultar ledger DMZ y "
                     "reconciliar antes de continuar"
                 )
+        if environment == "PROD" and execute:
+            final_package = load_trip_package(
+                pg_engine, trip_id, remote_environment, allowed_supplier_ids,
+                max_lines,
+            )
+            if (final_package.issues or final_package.pending_lines
+                    or final_package.confirmed_lines != final_package.total_lines):
+                raise RuntimeError(
+                    "El viaje no quedo completamente publicado; "
+                    f"confirmadas={final_package.confirmed_lines}, "
+                    f"total={final_package.total_lines}, "
+                    f"incidencias={list(final_package.issues)}"
+                )
+            result["package_status"] = "PUBLISHED"
+            result["already_confirmed"] = final_package.confirmed_lines
+            logger.info(
+                "Viaje %s publicado completo: %s/%s lineas confirmadas",
+                trip_id, final_package.confirmed_lines, final_package.total_lines,
+            )
         return result
     finally:
-        if dmz_engine is not None:
-            dmz_engine.dispose()
-        pg_engine.dispose()
+        try:
+            stack.close()
+        finally:
+            if dmz_engine is not None:
+                dmz_engine.dispose()
+            pg_engine.dispose()

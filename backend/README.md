@@ -241,8 +241,14 @@ importaciones PDD a SGM/Valkimia. Comienza en vista previa (`execute=false`),
 con una linea por corrida y schedule inactivo. Los deployments del puente
 `PDD_SGM_BRIDGE_PROD_MANUAL` y `PDD_SGM_BRIDGE_INTERVAL_PROD` se definen en
 `prefect.dmz-bridge.yaml` para el worker DMZ, con un archivo de entorno PROD
-independiente y el intervalo desactivado. La publicacion PROD exige una lista
-explicita de proveedores; el piloto limita cada ejecucion a una linea. El
+independiente y el intervalo desactivado. La publicacion PROD se limita al
+viaje aprobado indicado por `trip_uuid`; el puente r5 requiere ademas
+`line_uuid` y limita cada ejecucion manual a una linea. La lista de proveedores
+puede desactivarse con `PDD_BRIDGE_ALLOWED_SUPPLIER_IDS=ALL` y
+`PDD_BRIDGE_ALLOW_ALL_SUPPLIERS=true`. Despues de verificar la primera linea,
+`PDD_BRIDGE_ALLOW_BATCH_PROD=true` admite tandas de hasta 20 lineas del mismo
+`trip_uuid`; no convierte el viaje en una transaccion atomica ni resuelve el
+guard del backlog frente a importaciones activas. El
 runtime rechaza escrituras TEST a SGM PROD y exige la ruta CONNEXA PROD a
 SGM PROD fijada en el deployment. Desactivar el deployment historico
 `PDD_SGM_BRIDGE_TEST_TO_PROD_MANUAL` registrado en Prefect, ya retirado del
@@ -253,6 +259,11 @@ para preflight, DDL DMZ y recuperacion, y
 para la ruta y el piloto de proveedores. El estado de instalacion, IDs de
 Prefect y comandos para retomar el lunes estan en
 [`documentacion/30_traspaso_piloto_puente_sgm_prod_20261205.md`](../documentacion/30_traspaso_piloto_puente_sgm_prod_20261205.md).
+
+**Puente r6 (viaje completo):** la guía vigente para PROD está en
+[`31_envio_paquete_viaje_sgm_prod_20261206.md`](../documentacion/31_envio_paquete_viaje_sgm_prod_20261206.md).
+El texto r5 anterior documenta la versión instalada previamente en DMZ; r6
+requiere instalar el hotfix y actualizar el deployment antes de usarse.
 
 Producción no se despliega con ese archivo. `prefect.prod.yaml` contiene
 exclusivamente deployments con sufijo `_PROD`, usa la cola existente `pdd` y

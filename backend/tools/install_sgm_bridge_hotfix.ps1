@@ -24,8 +24,12 @@ if ($actual -ne $expected.ToUpperInvariant()) {
 }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmssfff'
-$stage = Join-Path ([IO.Path]::GetTempPath()) "pdd-sgm-bridge-r5-$stamp"
-$backup = Join-Path (Split-Path -Parent $backend) "sgm-bridge-r5-backup-$stamp"
+$release = [IO.Path]::GetFileNameWithoutExtension($zip)
+if ($release -notmatch '^pdd-sgm-bridge-hotfix-r[0-9]+$') {
+    throw "Nombre de ZIP inesperado: $release"
+}
+$stage = Join-Path ([IO.Path]::GetTempPath()) "$release-$stamp"
+$backup = Join-Path (Split-Path -Parent $backend) "$release-backup-$stamp"
 Expand-Archive -LiteralPath $zip -DestinationPath $stage
 
 $files = @(

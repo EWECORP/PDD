@@ -50,6 +50,5 @@ WHERE current_database() = 'connexa_platform_ms'
            AND tl.status = 'PUBLISH_PENDING'))
   AND p.status IN ('APPROVED', 'PARTIALLY_PUBLISHED')
   AND t.status IN ('APPROVED', 'PUBLISH_PENDING')
-  AND tl.c_proveedor_primario IN (619, 33716, 14338, 35060, 7668)
 ORDER BY i.requested_at, i.valkimia_import_id, l.valkimia_import_line_id
 LIMIT 20;
