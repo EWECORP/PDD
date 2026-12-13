@@ -15,14 +15,18 @@ from pdd_backend.db import build_operational_engine
 from pdd_backend.jobs.sgm_bridge import (
     BRIDGE_ROUTE_VERSION,
     assert_no_pending_article,
+    assert_active_rollout_branches,
+    assert_legacy_branches_clean,
     assert_sgm_datasource,
     bridge_line_status,
     build_dmz_engine,
+    find_open_vk_conflicts,
     load_candidates,
     load_trip_package,
     preflight_dmz,
     process_line,
     reconcile_line,
+    resolve_plan_trip,
     trip_execution_lock,
 )
 
@@ -54,6 +58,21 @@ def _allowed_supplier_ids(environment: str) -> tuple[int, ...] | None:
     return ids
 
 
+def _allowed_branch_ids(environment: str) -> tuple[int, ...] | None:
+    if environment != "PROD":
+        return None
+    raw = os.getenv("PDD_BRIDGE_ALLOWED_BRANCH_IDS", "").strip()
+    if not raw:
+        raise RuntimeError("PROD requiere PDD_BRIDGE_ALLOWED_BRANCH_IDS")
+    parts = [part.strip() for part in raw.split(",")]
+    if any(not part.isdecimal() or not 1 <= int(part) <= 999 for part in parts):
+        raise ValueError("Lista de sucursales invalida: usar codigos 1..999")
+    ids = tuple(int(part) for part in parts)
+    if len(ids) != len(set(ids)) or len(ids) > 20:
+        raise ValueError("Lista de sucursales duplicada o mayor que 20")
+    return ids
+
+
 def _load_bridge_environment() -> None:
     path_value = os.getenv("PDD_BRIDGE_ENV_PATH")
     if not path_value:
@@ -67,6 +86,8 @@ def _load_bridge_environment() -> None:
 @flow(name="PDD - Puente controlado Connexa SGM Valkimia", log_prints=True)
 def pdd_sgm_bridge_flow(
     trip_uuid: str | None = None,
+    plan_code: str | None = None,
+    trip_code: str | None = None,
     line_uuid: str | None = None,
     adapter_code: str = "VALKIMIA",
     max_lines: int = 1,
@@ -99,6 +120,8 @@ def pdd_sgm_bridge_flow(
         raise ValueError("execute y reconcile_only son excluyentes")
     trip_id = UUID(trip_uuid) if trip_uuid else None
     line_id = UUID(line_uuid) if line_uuid else None
+    if trip_code and not plan_code:
+        raise ValueError("trip_code requiere plan_code")
     source_adapter = adapter_code.strip()
     if source_adapter != "VALKIMIA":
         raise ValueError("El puente actual solo admite adapter_code=VALKIMIA")
@@ -108,6 +131,7 @@ def pdd_sgm_bridge_flow(
     if environment != "PROD" and max_lines > 20:
         raise ValueError("Fuera de PROD max_lines no puede superar 20")
     allowed_supplier_ids = _allowed_supplier_ids(environment)
+    allowed_branch_ids = _allowed_branch_ids(environment)
     remote_environment = os.getenv(
         "PDD_BRIDGE_REMOTE_ENVIRONMENT", environment
     ).strip().upper()
@@ -120,8 +144,8 @@ def pdd_sgm_bridge_flow(
             and deployment_route["PDD_BRIDGE_DEPLOYMENT_REMOTE_ENV"] != remote_environment):
         raise RuntimeError("Destino SGM distinto del deployment")
     if environment == "PROD":
-        if trip_id is None:
-            raise RuntimeError("El puente PROD requiere trip_uuid explicito")
+        if trip_id is None and not plan_code:
+            raise RuntimeError("El puente PROD requiere plan_code o trip_uuid")
         if (deployment_route["PDD_BRIDGE_DEPLOYMENT_SOURCE_ENV"] != "PROD"
                 or deployment_route["PDD_BRIDGE_DEPLOYMENT_REMOTE_ENV"] != "PROD"
                 or remote_environment != "PROD"):
@@ -187,13 +211,21 @@ def pdd_sgm_bridge_flow(
     dmz_engine = None
     stack = ExitStack()
     try:
+        resolved_trip_code = None
+        if plan_code:
+            resolved_trip_id, resolved_trip_code = resolve_plan_trip(
+                pg_engine, plan_code, trip_code,
+            )
+            if trip_id is not None and trip_id != resolved_trip_id:
+                raise ValueError("trip_uuid no pertenece al plan_code indicado")
+            trip_id = resolved_trip_id
         if environment == "PROD" and execute:
             stack.enter_context(trip_execution_lock(pg_engine, trip_id))
         package = None
         if environment == "PROD" and not reconcile_only:
             package = load_trip_package(
                 pg_engine, trip_id, remote_environment, allowed_supplier_ids,
-                max_lines, line_id,
+                max_lines, line_id, allowed_branch_ids,
             )
             lines = list(package.pending_lines)
             issues = list(package.issues)
@@ -201,6 +233,7 @@ def pdd_sgm_bridge_flow(
             lines, issues = load_candidates(
                 pg_engine, environment, source_adapter, max_lines,
                 trip_id, line_id, remote_environment, allowed_supplier_ids,
+                allowed_branch_ids,
             )
             seen_pairs: set[tuple[int, int, int]] = set()
             for line in lines:
@@ -218,6 +251,10 @@ def pdd_sgm_bridge_flow(
             "remote_environment": remote_environment,
             "mode": "RECONCILE" if reconcile_only else "EXECUTE" if execute else "PREVIEW",
             "adapter_code": source_adapter,
+            "plan_code": plan_code.strip().upper() if plan_code else None,
+            "trip_code": resolved_trip_code,
+            "trip_uuid": str(trip_id) if trip_id else None,
+            "branch_scope": list(allowed_branch_ids) if allowed_branch_ids else None,
             "supplier_scope": (
                 list(allowed_supplier_ids)
                 if allowed_supplier_ids is not None else "ALL" if environment == "PROD" else "UNRESTRICTED_TEST"
@@ -263,6 +300,8 @@ def pdd_sgm_bridge_flow(
         if not lines:
             return result
 
+        if environment == "PROD" and execute:
+            assert_active_rollout_branches(pg_engine, package.branches)
         dmz_engine = build_dmz_engine()
         preflight_dmz(dmz_engine)
         if environment == "PROD":
@@ -271,8 +310,19 @@ def pdd_sgm_bridge_flow(
                 deployment_route["PDD_BRIDGE_DEPLOYMENT_SGM_DATASOURCE"],
             )
         if environment == "PROD" and execute:
+            assert_legacy_branches_clean(dmz_engine, package.branches)
             remote_issues = []
+            vk_conflicts = find_open_vk_conflicts(dmz_engine, lines)
             for line in lines:
+                if (line.sucursal, line.articulo) in vk_conflicts:
+                    remote_issues.append({
+                        "line_uuid": str(line.line_uuid),
+                        "reason": (
+                            "VKM ya tiene cantidad sin remitir para "
+                            f"sucursal {line.sucursal}, articulo {line.articulo}"
+                        ),
+                    })
+                    continue
                 ledger = bridge_line_status(dmz_engine, line)
                 status = str(ledger["status"]) if ledger else None
                 if status in {"UNKNOWN", "SGM_CALLING", "VK_CALLING"}:
@@ -293,6 +343,8 @@ def pdd_sgm_bridge_flow(
                     f"Paquete bloqueado antes del primer alta: {remote_issues}"
                 )
         for line in lines:
+            if environment == "PROD" and execute:
+                assert_active_rollout_branches(pg_engine, (line.sucursal,))
             outcome = (
                 reconcile_line(dmz_engine, pg_engine, line)
                 if reconcile_only else process_line(dmz_engine, pg_engine, line)
@@ -312,7 +364,7 @@ def pdd_sgm_bridge_flow(
         if environment == "PROD" and execute:
             final_package = load_trip_package(
                 pg_engine, trip_id, remote_environment, allowed_supplier_ids,
-                max_lines,
+                max_lines, allowed_branch_ids=allowed_branch_ids,
             )
             if (final_package.issues or final_package.pending_lines
                     or final_package.confirmed_lines != final_package.total_lines):

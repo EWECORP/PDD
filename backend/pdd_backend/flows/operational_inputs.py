@@ -13,7 +13,10 @@ from pdd_backend.jobs.operational_inputs import (
     publish_item_logistics,
 )
 from pdd_backend.jobs.daily_decas import run_daily_decas
-from pdd_backend.jobs.backlog import publish_current_backlog
+from pdd_backend.jobs.backlog import (
+    ActiveImportsPreventBacklog,
+    publish_current_backlog,
+)
 
 
 @task(name="PDD - Publicar datos logisticos de articulos")
@@ -207,15 +210,41 @@ def publish_backlog_task(
     target_settings = OperationalSettings.from_env()
     target_engine = build_operational_engine(target_settings)
     try:
-        result = publish_current_backlog(
-            target_engine=target_engine,
-            target_settings=target_settings,
-            source_daily_run_uuid=UUID(daily_calculation_run_uuid),
-            created_by=created_by,
-            calculation_run_uuid=(
-                UUID(calculation_run_uuid) if calculation_run_uuid else None
-            ),
-        ).serializable()
+        try:
+            result = publish_current_backlog(
+                target_engine=target_engine,
+                target_settings=target_settings,
+                source_daily_run_uuid=UUID(daily_calculation_run_uuid),
+                created_by=created_by,
+                calculation_run_uuid=(
+                    UUID(calculation_run_uuid) if calculation_run_uuid else None
+                ),
+            ).serializable()
+        except ActiveImportsPreventBacklog as exc:
+            get_run_logger().warning(
+                "DAILY_DECAS quedo calculado, pero el backlog no se reemplazo: %s",
+                exc,
+            )
+            try:
+                emit_event(
+                    event="pdd.backlog.held_active_imports",
+                    resource={"prefect.resource.id": "pdd.backlog.active_imports"},
+                    payload={
+                        "target_database": target_settings.pg_database,
+                        "source_daily_run_uuid": daily_calculation_run_uuid,
+                        "active_imports": exc.count,
+                    },
+                )
+            except Exception as event_exc:
+                get_run_logger().warning(
+                    "No se pudo emitir alerta de backlog retenido: %s", event_exc
+                )
+            return {
+                "status": "HELD_ACTIVE_IMPORTS",
+                "active_imports": exc.count,
+                "source_daily_run_uuid": daily_calculation_run_uuid,
+                "target_database": target_settings.pg_database,
+            }
         if result["excluded_directed_count"]:
             logger = get_run_logger()
             logger.warning(

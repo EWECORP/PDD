@@ -24,6 +24,17 @@ ATTRIBUTION_VERSION = "DECAS_ATTRIBUTION_V1"
 DECAS_TYPES = ("D", "E", "C", "A", "S")
 
 
+class ActiveImportsPreventBacklog(RuntimeError):
+    """La deuda se calculo, pero no es seguro reemplazar el backlog vigente."""
+
+    def __init__(self, count: int) -> None:
+        self.count = count
+        super().__init__(
+            f"Hay {count} importaciones Valkimia activas; "
+            "falta habilitar su conciliacion en backlog"
+        )
+
+
 @dataclass(frozen=True)
 class BacklogPublicationResult:
     calculation_run_uuid: UUID
@@ -500,9 +511,7 @@ def publish_current_backlog(
             {"origin_cd": origin_cd},
         ).scalar_one()
         if active_imports:
-            raise RuntimeError(
-                "Hay importaciones Valkimia activas; falta habilitar su conciliacion en backlog"
-            )
+            raise ActiveImportsPreventBacklog(active_imports)
 
         excluded_directed = _read_excluded_directed(
             target, daily["calculation_run_id"], business_date

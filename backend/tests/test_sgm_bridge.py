@@ -74,6 +74,91 @@ class BridgeContractTests(TestCase):
         oversized = sgm_bridge.load_trip_package(engine, trip, "PROD", None, 1)
         self.assertIn("supera max_lines", oversized.issues[0]["reason"])
 
+        rows.all.return_value = [confirmed, pending]
+        wrong_branch = sgm_bridge.load_trip_package(
+            engine, trip, "PROD", None, 1000,
+            allowed_branch_ids=(5, 38),
+        )
+        self.assertEqual(wrong_branch.branches, (12,))
+        self.assertEqual(len(wrong_branch.issues), 2)
+        self.assertTrue(all(
+            "Sucursal fuera" in issue["reason"] for issue in wrong_branch.issues
+        ))
+
+    def test_visible_plan_code_resolves_one_trip_and_rejects_ambiguity(self) -> None:
+        trip = UUID("22222222-2222-4222-8222-222222222222")
+        engine = MagicMock()
+        connection = engine.connect.return_value.__enter__.return_value
+        rows = connection.execute.return_value.mappings.return_value
+        rows.all.return_value = [{"dispatch_trip_uuid": trip, "trip_code": "PV-ONE"}]
+        self.assertEqual(
+            sgm_bridge.resolve_plan_trip(engine, "pd-2026-12-10-6114"),
+            (trip, "PV-ONE"),
+        )
+        second = UUID("33333333-3333-4333-8333-333333333333")
+        rows.all.return_value = [
+            {"dispatch_trip_uuid": trip, "trip_code": "PV-ONE"},
+            {"dispatch_trip_uuid": second, "trip_code": "PV-TWO"},
+        ]
+        with self.assertRaisesRegex(ValueError, "indicar trip_code"):
+            sgm_bridge.resolve_plan_trip(engine, "PD-2026-12-10-6114")
+        self.assertEqual(
+            sgm_bridge.resolve_plan_trip(
+                engine, "PD-2026-12-10-6114", "PV-TWO"
+            ),
+            (second, "PV-TWO"),
+        )
+        with self.assertRaisesRegex(ValueError, "plan_code invalido"):
+            sgm_bridge.resolve_plan_trip(engine, "6114")
+
+    def test_branch_rollout_requires_active_and_sgm_cutover_evidence(self) -> None:
+        engine = MagicMock()
+        rows = engine.connect.return_value.__enter__.return_value.execute.return_value.mappings.return_value
+        rows.all.return_value = [
+            {"sucursal": 38, "status": "ACTIVE",
+             "sgm_creation_disabled_at": datetime.now(),
+             "sgm_disable_evidence": "ticket 123",
+             "remote_cleanup_checked_at": datetime.now(),
+             "remote_cleanup_evidence": "SGM/VKM sin abiertos"},
+            {"sucursal": 5, "status": "PREPARED",
+             "sgm_creation_disabled_at": None,
+             "sgm_disable_evidence": None,
+             "remote_cleanup_checked_at": None,
+             "remote_cleanup_evidence": None},
+        ]
+        with self.assertRaisesRegex(RuntimeError, r"\[5\]"):
+            sgm_bridge.assert_active_rollout_branches(engine, (5, 38))
+        sgm_bridge.assert_active_rollout_branches(engine, (38,))
+        rows.all.return_value[0]["remote_cleanup_checked_at"] = datetime(2020, 1, 1)
+        with self.assertRaisesRegex(RuntimeError, r"\[38\]"):
+            sgm_bridge.assert_active_rollout_branches(engine, (38,))
+
+    def test_open_vk_debt_blocks_same_branch_and_article(self) -> None:
+        engine = MagicMock()
+        rows = engine.connect.return_value.__enter__.return_value.execute.return_value.mappings.return_value
+        rows.all.return_value = [{"sucursal": 12, "articulo": 62047}]
+        self.assertEqual(
+            sgm_bridge.find_open_vk_conflicts(engine, [_line()]),
+            {(12, 62047)},
+        )
+        self.assertEqual(sgm_bridge.find_open_vk_conflicts(engine, []), set())
+
+    def test_legacy_branch_preflight_rejects_open_vk_debt(self) -> None:
+        engine = MagicMock()
+        connection = engine.connect.return_value.__enter__.return_value
+        first = MagicMock()
+        first.mappings.return_value.one_or_none.return_value = None
+        second = MagicMock()
+        second.mappings.return_value.one_or_none.return_value = {
+            "sucursal": 38, "ini_id": 167558132,
+        }
+        connection.execute.side_effect = [first, second]
+        with patch.dict("os.environ", {
+            "PDD_BRIDGE_SGM_LINKED_SERVER": "DIARCOP001",
+        }):
+            with self.assertRaisesRegex(RuntimeError, "VKM conserva"):
+                sgm_bridge.assert_legacy_branches_clean(engine, (38,))
+
     def test_remote_call_sets_query_timeout_on_driver_connection(self) -> None:
         class CursorWithoutTimeout:
             __slots__ = ("description", "executed")
@@ -469,6 +554,27 @@ class BridgeContractTests(TestCase):
         }, clear=True):
             self.assertIsNone(flow_module._allowed_supplier_ids("PROD"))
 
+    def test_prod_branch_scope_is_explicit_and_bounded(self) -> None:
+        from pdd_backend.flows import sgm_bridge as flow_module
+
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "ALLOWED_BRANCH_IDS"):
+                flow_module._allowed_branch_ids("PROD")
+        with patch.dict("os.environ", {
+            "PDD_BRIDGE_ALLOWED_BRANCH_IDS": "38,5",
+        }, clear=True):
+            self.assertEqual(flow_module._allowed_branch_ids("PROD"), (38, 5))
+        with patch.dict("os.environ", {
+            "PDD_BRIDGE_ALLOWED_BRANCH_IDS": "38,38",
+        }, clear=True):
+            with self.assertRaisesRegex(ValueError, "duplicada"):
+                flow_module._allowed_branch_ids("PROD")
+        with patch.dict("os.environ", {
+            "PDD_BRIDGE_ALLOWED_BRANCH_IDS": "ALL",
+        }, clear=True):
+            with self.assertRaisesRegex(ValueError, "invalida"):
+                flow_module._allowed_branch_ids("PROD")
+
     def test_preview_does_not_connect_to_dmz_or_publish(self) -> None:
         from pdd_backend.flows import sgm_bridge as flow_module
 
@@ -488,7 +594,7 @@ class BridgeContractTests(TestCase):
                           return_value=SimpleNamespace(info=lambda *a, **k: None)):
             result = flow_module.pdd_sgm_bridge_flow.fn(adapter_code="VALKIMIA")
         self.assertEqual(result["mode"], "PREVIEW")
-        self.assertEqual(result["route_version"], "trip-package-20261206-r6")
+        self.assertEqual(result["route_version"], "branch-plan-code-20261213-r7")
         self.assertEqual(result["selected"], 1)
         self.assertEqual(result["lines"][0]["sgm_user"], "CONNEXA")
         self.assertEqual(result["lines"][0]["sgm_terminal"], _line().terminal)
@@ -543,6 +649,7 @@ class BridgeContractTests(TestCase):
 
         enabled = {
             "PDD_BRIDGE_ALLOWED_SUPPLIER_IDS": "619,33716,14338,35060,7668",
+            "PDD_BRIDGE_ALLOWED_BRANCH_IDS": "38,5",
             "PDD_BRIDGE_DEPLOYMENT_SOURCE_ENV": "PROD",
             "PDD_BRIDGE_DEPLOYMENT_REMOTE_ENV": "PROD",
             "PDD_BRIDGE_DEPLOYMENT_PG_HOST": "186.158.182.127",
@@ -581,6 +688,7 @@ class BridgeContractTests(TestCase):
         settings = {
             "PDD_BRIDGE_ALLOWED_SUPPLIER_IDS": "ALL",
             "PDD_BRIDGE_ALLOW_ALL_SUPPLIERS": "true",
+            "PDD_BRIDGE_ALLOWED_BRANCH_IDS": "38,5",
             "PDD_BRIDGE_DEPLOYMENT_SOURCE_ENV": "PROD",
             "PDD_BRIDGE_DEPLOYMENT_REMOTE_ENV": "PROD",
             "PDD_BRIDGE_DEPLOYMENT_PG_HOST": "186.158.182.127",
@@ -613,6 +721,7 @@ class BridgeContractTests(TestCase):
         self.assertEqual(result["package_status"], "BLOCKED")
         self.assertEqual(result["selected"], 2)
         self.assertEqual(len(result["issues"]), 1)
+        self.assertEqual(result["branch_scope"], [38, 5])
 
     def test_prod_package_remote_conflict_stops_before_any_line_write(self) -> None:
         from pdd_backend.flows import sgm_bridge as flow_module
@@ -621,6 +730,7 @@ class BridgeContractTests(TestCase):
         settings = {
             "PDD_BRIDGE_ALLOWED_SUPPLIER_IDS": "ALL",
             "PDD_BRIDGE_ALLOW_ALL_SUPPLIERS": "true",
+            "PDD_BRIDGE_ALLOWED_BRANCH_IDS": "38,5",
             "PDD_BRIDGE_DEPLOYMENT_SOURCE_ENV": "PROD",
             "PDD_BRIDGE_DEPLOYMENT_REMOTE_ENV": "PROD",
             "PDD_BRIDGE_DEPLOYMENT_PG_HOST": "186.158.182.127",
@@ -651,6 +761,9 @@ class BridgeContractTests(TestCase):
              patch.object(flow_module, "build_dmz_engine", return_value=MagicMock()), \
              patch.object(flow_module, "trip_execution_lock", return_value=nullcontext()), \
              patch.object(flow_module, "load_trip_package", return_value=package), \
+             patch.object(flow_module, "assert_active_rollout_branches"), \
+             patch.object(flow_module, "assert_legacy_branches_clean"), \
+             patch.object(flow_module, "find_open_vk_conflicts", return_value=set()), \
              patch.object(flow_module, "preflight_dmz"), \
              patch.object(flow_module, "assert_sgm_datasource"), \
              patch.object(flow_module, "bridge_line_status", return_value=None), \

@@ -2,9 +2,13 @@ from datetime import date, datetime, timezone
 from inspect import getsource
 from pathlib import Path
 from uuid import UUID
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import yaml
+from pdd_backend.jobs.backlog import ActiveImportsPreventBacklog
+from pdd_backend.flows import operational_inputs
 
 from pdd_backend.jobs.daily_pipeline import (
     DailySourceState,
@@ -28,6 +32,31 @@ MODEL_UUID = UUID("a0a35b25-628d-43f1-b651-82c97207fc60")
 CONFIG_UUID = UUID("2f916828-c59d-4190-a795-29ac5cfc1a66")
 PDVB_RUN_UUID = UUID("776354b5-b291-58ea-9579-0b86df61023b")
 PUBLICATION_BATCH_UUID = UUID("8e07e28e-cf23-41e4-a4b6-c0a8a6b5e0b7")
+
+
+def test_active_imports_hold_backlog_without_failing_daily_debt() -> None:
+    engine = SimpleNamespace(dispose=lambda: None)
+    warnings = []
+    with patch.object(
+        operational_inputs.OperationalSettings, "from_env",
+        return_value=SimpleNamespace(pg_database="connexa_platform_ms"),
+    ), patch.object(
+        operational_inputs, "build_operational_engine", return_value=engine,
+    ), patch.object(
+        operational_inputs, "publish_current_backlog",
+        side_effect=ActiveImportsPreventBacklog(2),
+    ), patch.object(
+        operational_inputs, "get_run_logger",
+        return_value=SimpleNamespace(warning=lambda *args: warnings.append(args)),
+    ), patch.object(operational_inputs, "emit_event") as emit_event:
+        result = operational_inputs.publish_backlog_task.fn(
+            "11111111-1111-4111-8111-111111111111", "pdd.daily",
+        )
+    assert result["status"] == "HELD_ACTIVE_IMPORTS"
+    assert result["active_imports"] == 2
+    assert result["target_database"] == "connexa_platform_ms"
+    assert warnings
+    emit_event.assert_called_once()
 
 
 def source_state(**overrides) -> DailySourceState:

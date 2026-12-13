@@ -18,13 +18,14 @@ from typing import Any, Iterator
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import URL, Engine, create_engine, text
+from sqlalchemy import URL, Engine, bindparam, create_engine, text
 
 
 BRIDGE_STATE = "PDD_BRIDGE"
-BRIDGE_ROUTE_VERSION = "trip-package-20261206-r6"
+BRIDGE_ROUTE_VERSION = "branch-plan-code-20261213-r7"
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 LINKED_SERVER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+PLAN_CODE_RE = re.compile(r"^PD-\d{4}-\d{2}-\d{2}-\d+$")
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,7 @@ class TripPackage:
     confirmed_lines: int
     pending_lines: tuple[BridgeLine, ...]
     issues: tuple[dict[str, str], ...]
+    branches: tuple[int, ...] = ()
 
 
 def _decimal(value: Any, field: str) -> Decimal:
@@ -208,6 +210,68 @@ TRIP_PACKAGE_SQL = text("""
 """)
 
 
+def resolve_plan_trip(
+    pg_engine: Engine, plan_code: str, trip_code: str | None = None,
+) -> tuple[UUID, str]:
+    """Resuelve el identificador visible del plan sin elegir un viaje ambiguo."""
+    code = plan_code.strip().upper()
+    if not PLAN_CODE_RE.fullmatch(code):
+        raise ValueError("plan_code invalido; usar PD-AAAA-MM-DD-NNNN")
+    with pg_engine.connect() as connection:
+        rows = connection.execute(text("""
+            SELECT t.dispatch_trip_uuid, t.trip_code
+            FROM stock_management.pdd_dispatch_plan AS p
+            JOIN stock_management.pdd_dispatch_trip AS t
+              ON t.dispatch_plan_id = p.dispatch_plan_id
+            WHERE p.plan_code = :plan_code AND p.origin_cd = 41
+            ORDER BY t.trip_code
+        """), {"plan_code": code}).mappings().all()
+    if not rows:
+        raise ValueError(f"Plan {code} sin viajes o inexistente")
+    if trip_code:
+        selected = [row for row in rows if row["trip_code"] == trip_code.strip().upper()]
+        if len(selected) != 1:
+            raise ValueError(f"trip_code {trip_code!r} no pertenece al plan {code}")
+    elif len(rows) == 1:
+        selected = rows
+    else:
+        choices = ", ".join(str(row["trip_code"]) for row in rows)
+        raise ValueError(
+            f"Plan {code} tiene {len(rows)} viajes; indicar trip_code: {choices}"
+        )
+    return UUID(str(selected[0]["dispatch_trip_uuid"])), str(selected[0]["trip_code"])
+
+
+def assert_active_rollout_branches(
+    pg_engine: Engine, branches: tuple[int, ...],
+) -> None:
+    """Exige corte SGM registrado para todas las sucursales del viaje."""
+    if not branches:
+        raise RuntimeError("Viaje sin sucursales para validar despliegue")
+    with pg_engine.connect() as connection:
+        rows = connection.execute(text("""
+            SELECT sucursal, status, sgm_creation_disabled_at,
+                   sgm_disable_evidence, remote_cleanup_checked_at,
+                   remote_cleanup_evidence
+            FROM stock_management.pdd_branch_rollout
+            WHERE sucursal = ANY(CAST(:branches AS integer[]))
+        """), {"branches": list(branches)}).mappings().all()
+    active = {
+        int(row["sucursal"]) for row in rows
+        if row["status"] == "ACTIVE"
+        and row["sgm_creation_disabled_at"] is not None
+        and str(row["sgm_disable_evidence"] or "").strip()
+        and row["remote_cleanup_checked_at"] is not None
+        and str(row["remote_cleanup_evidence"] or "").strip()
+        and row["remote_cleanup_checked_at"] >= row["sgm_creation_disabled_at"]
+    }
+    missing = sorted(set(branches) - active)
+    if missing:
+        raise RuntimeError(
+            f"Sucursales sin corte SGM y activacion PDD: {missing}"
+        )
+
+
 def load_trip_package(
     pg_engine: Engine,
     trip_uuid: UUID,
@@ -215,6 +279,7 @@ def load_trip_package(
     allowed_supplier_ids: tuple[int, ...] | None,
     max_lines: int,
     inspected_line_uuid: UUID | None = None,
+    allowed_branch_ids: tuple[int, ...] | None = None,
 ) -> TripPackage:
     """Valida el viaje completo antes de cualquier alta remota."""
     with pg_engine.connect() as connection:
@@ -256,6 +321,9 @@ def load_trip_package(
                 raise ValueError("Importacion vinculada a otra parada")
             if row["sucursal"] != row["stop_sucursal"]:
                 raise ValueError("Sucursal de linea y parada difieren")
+            if (allowed_branch_ids is not None
+                    and int(row["sucursal"]) not in allowed_branch_ids):
+                raise ValueError("Sucursal fuera de la lista habilitada")
             if _decimal(row["imported_quantity"], "imported_quantity") != _decimal(row["planned_quantity"], "planned_quantity"):
                 raise ValueError("Cantidad importada difiere de la linea aprobada")
             line = BridgeLine(
@@ -324,6 +392,7 @@ def load_trip_package(
         confirmed_lines=confirmed,
         pending_lines=tuple(pending),
         issues=tuple(issues),
+        branches=tuple(sorted({int(row["sucursal"]) for row in rows})),
     )
 
 
@@ -356,6 +425,7 @@ def load_candidates(
     line_uuid: UUID | None,
     remote_environment: str = "TEST",
     allowed_supplier_ids: tuple[int, ...] | None = None,
+    allowed_branch_ids: tuple[int, ...] | None = None,
 ) -> tuple[list[BridgeLine], list[dict[str, str]]]:
     with pg_engine.connect() as connection:
         rows = connection.execute(SOURCE_SQL, {
@@ -377,6 +447,9 @@ def load_candidates(
         try:
             if row["sucursal"] != row["stop_sucursal"]:
                 raise ValueError("Sucursal de linea y parada difieren")
+            if (allowed_branch_ids is not None
+                    and int(row["sucursal"]) not in allowed_branch_ids):
+                raise ValueError("Sucursal fuera de la lista habilitada")
             if _decimal(row["imported_quantity"], "importedQuantity") != _decimal(
                 row["planned_quantity"], "plannedQuantity"
             ):
@@ -741,6 +814,80 @@ def assert_no_pending_article(engine: Engine, line: BridgeLine) -> None:
         raise RuntimeError(
             "SGM ya tiene otra transferencia pendiente del articulo; "
             "no crear la linea PDD"
+        )
+
+
+def find_open_vk_conflicts(
+    engine: Engine, lines: tuple[BridgeLine, ...] | list[BridgeLine],
+) -> set[tuple[int, int]]:
+    """Detecta deuda VKM abierta para el mismo destino/articulo del paquete."""
+    if not lines:
+        return set()
+    branches = sorted({line.sucursal for line in lines})
+    articles = sorted({line.articulo for line in lines})
+    query = text("""
+        SELECT DISTINCT INIEntId AS sucursal, INIArtId AS articulo
+        FROM repl.V_VALKIMIA_ESTADO_TRANFERENCIAS
+        WHERE INIDepId = 41
+          AND INIEntId IN :branches
+          AND INIArtId IN :articles
+          AND INIEst IN ('ACO','REM')
+          AND INICnt1 > ISNULL(INICnt1Rem, 0)
+    """).bindparams(
+        bindparam("branches", expanding=True),
+        bindparam("articles", expanding=True),
+    )
+    with engine.connect() as connection:
+        rows = connection.execute(query, {
+            "branches": branches, "articles": articles,
+        }).mappings().all()
+    return {
+        (int(row["sucursal"]), int(row["articulo"]))
+        for row in rows
+    }
+
+
+def assert_legacy_branches_clean(
+    engine: Engine, branches: tuple[int, ...],
+) -> None:
+    """No abrir el piloto mientras sigan transferencias legacy sin resolver."""
+    if not branches:
+        raise RuntimeError("Falta sucursal para el control SGM/VKM")
+    linked = linked_server_name()
+    pending_sgm = text(f"""
+        SELECT TOP (1) C_SUCU_DEST AS sucursal, U_ID_SINCRO AS sgm_id
+        FROM {linked}.[DiarcoP].[dbo].[T058_ARTICULOS_TRANSF_PEND]
+        WHERE C_SUCU_ORIG = 41
+          AND C_SUCU_DEST IN :branches
+          AND M_ENVIADO = 'N'
+        ORDER BY U_ID_SINCRO
+    """).bindparams(bindparam("branches", expanding=True))
+    open_vk = text("""
+        SELECT TOP (1) INIEntId AS sucursal, INIId AS ini_id
+        FROM repl.V_VALKIMIA_ESTADO_TRANFERENCIAS
+        WHERE INIDepId = 41
+          AND INIEntId IN :branches
+          AND INIEst IN ('ACO','REM')
+          AND INICnt1 > ISNULL(INICnt1Rem, 0)
+          AND RTRIM(ISNULL(INIUsuReg, '')) <> 'CONNEXA'
+        ORDER BY INIId
+    """).bindparams(bindparam("branches", expanding=True))
+    with engine.connect() as connection:
+        sgm_row = connection.execute(
+            pending_sgm, {"branches": list(branches)}
+        ).mappings().one_or_none()
+        vk_row = connection.execute(
+            open_vk, {"branches": list(branches)}
+        ).mappings().one_or_none()
+    if sgm_row is not None:
+        raise RuntimeError(
+            f"SGM conserva transferencia sin enviar en sucursal "
+            f"{sgm_row['sucursal']}: {sgm_row['sgm_id']}"
+        )
+    if vk_row is not None:
+        raise RuntimeError(
+            f"VKM conserva transferencia legacy abierta en sucursal "
+            f"{vk_row['sucursal']}: {vk_row['ini_id']}"
         )
 
 

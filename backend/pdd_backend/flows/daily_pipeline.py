@@ -432,6 +432,27 @@ def _run_operational_daily_flow(
         run_ids["BACKLOG"],
         wait_for=[daily_decas],
     )
+    if backlog.get("status") == "HELD_ACTIVE_IMPORTS":
+        logger.warning(
+            "Pipeline diario DEGRADED: DAILY_DECAS=%s calculado; "
+            "backlog anterior conservado por %s importaciones activas",
+            daily_decas["calculation_run_uuid"], backlog["active_imports"],
+        )
+        return {
+            "status": "DEGRADED",
+            "reason": "BACKLOG_HELD_ACTIVE_IMPORTS",
+            "pipeline_revision": pipeline_revision,
+            "context": context,
+            "run_ids": run_ids,
+            "readiness": readiness,
+            "inventory_coverage": inventory_coverage,
+            "features": features,
+            "pdvb": pdvb,
+            "pdvb_publication": pdvb_publication,
+            "item_logistics": logistics,
+            "daily_decas": daily_decas,
+            "backlog": backlog,
+        }
     if backlog.get("excluded_directed_count"):
         logger.warning(
             "Backlog omitio %s lineas dirigidas sin contexto de planificacion; "
@@ -585,6 +606,26 @@ def pdd_operational_publish_desa_flow(
         run_ids["BACKLOG"],
         wait_for=[daily_decas],
     )
+    if backlog.get("status") == "HELD_ACTIVE_IMPORTS":
+        logger.warning(
+            "Pipeline DESA DEGRADED: DAILY_DECAS=%s calculado; "
+            "backlog anterior conservado por %s importaciones activas",
+            daily_decas["calculation_run_uuid"], backlog["active_imports"],
+        )
+        return {
+            "status": "DEGRADED",
+            "reason": "BACKLOG_HELD_ACTIVE_IMPORTS",
+            "pipeline_revision": pipeline_revision,
+            "context": context,
+            "target": target,
+            "run_ids": run_ids,
+            "analytical_pdvb": analytical_pdvb,
+            "readiness": readiness,
+            "pdvb_publication": pdvb_publication,
+            "item_logistics": logistics,
+            "daily_decas": daily_decas,
+            "backlog": backlog,
+        }
 
     logger.info(
         "Publicacion diaria DESA completada: fecha=%s, fecha_stock=%s, PDVB=%s, "
