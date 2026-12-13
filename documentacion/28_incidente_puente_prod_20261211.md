@@ -1,6 +1,6 @@
 # Incidente del puente PDD PROD del 11/12/2026
 
-Estado de la revisión: **descarte de CONNEXA preparado y simulado; no aplicado**.
+Estado de la revisión: **descarte aplicado en CONNEXA PROD el 13/12/2026**.
 La eliminación/desestimación en VKM es manual y todavía no se confirmó.
 La conectividad con data-sync se restableció y se ejecutó el diagnóstico
 remoto de solo lectura desde esta estación.
@@ -60,33 +60,34 @@ filas remotas.
 ## Secuencia para cerrar el incidente
 
 1. Mantener deshabilitada la publicación del puente para este viaje y no
-   reintentar execute=true ni reconcile_only=true. Repetir el
+   reintentar execute=true ni reconcile_only=true. Se repitió el
    [diagnóstico data-sync de solo lectura](../backend/contracts/sql/sgm_bridge_incident_20261211_data_sync_readonly.sql)
-   en data-sync PROD antes de cualquier cambio remoto o aplicación.
-   Comparar con la conciliación anterior y detenerse si aparece otra
-   identidad o cambian las cantidades preparadas/remitidas.
-2. Operaciones confirma que las filas VKM correspondientes no tuvieron
-   preparación ni remito y realiza la eliminación/desestimación manual
-   prevista. Documentar qué INIId se trató. Revisar la fila SGM
+   en data-sync PROD antes del descarte. El ledger y los IDs seguían
+   iguales; VKM 167558132 continuaba en ACO, preparado y remitido cero.
+2. Operaciones debe realizar la eliminación/desestimación manual prevista
+   en VKM y documentar el INIId 167558132. Revisar la fila SGM
    10412599 y su marca M_ENVIADO; la cancelación CONNEXA no modifica
    SGM, VKM, TRANSF_CONNEXA_IN ni PDD_BRIDGE_LINE.
-3. Ejecutar la [simulación PostgreSQL](../backend/contracts/sql/sgm_bridge_incident_20261211_retire_prod_dry_run.sql)
-   en connexa_platform_ms. Tiene guards de identidad, estado, cantidades,
-   progreso, reservas, outbox y lock del puente. Termina en ROLLBACK.
-   Resultado observado el 13/12: SIMULACION_OK; 208 líneas y 15.457
-   unidades canceladas, outbox DEAD_LETTER, cero importaciones activas
-   dentro de la transacción; el ROLLBACK confirmó que no se persistió.
-4. Con la conciliación remota resuelta, ejecutar el
+3. Se repitió la [simulación PostgreSQL](../backend/contracts/sql/sgm_bridge_incident_20261211_retire_prod_dry_run.sql)
+   en connexa_platform_ms. Sus guards pasaron y terminó en ROLLBACK.
+4. Por instrucción expresa del operador se ejecutó el
    [script de aplicación](../backend/contracts/sql/sgm_bridge_incident_20261211_retire_prod_apply.sql)
-   una sola vez. Difiere de la simulación solo en el encabezado y el
-   COMMIT final. Si cualquier guard falla, no forzar estados manualmente:
-   tomar una foto nueva y ajustar el retiro a la situación real.
-5. Verificar en CONNEXA que plan, viaje e importación estén CANCELLED,
-   que las 208 líneas estén canceladas, las reservas en cero, el outbox
-   DEAD_LETTER y las importaciones activas del CD 41 en cero. Confirmar
-   separadamente la disposición final SGM/VKM. Recién entonces reanudar
-   los procesos diarios. Una planificación nueva debe tomar un snapshot
-   actualizado, sin reutilizar este viaje.
+   una sola vez, con COMMIT. La limpieza manual VKM quedó pendiente y
+   registrada en el evento de negocio y en el detalle de importación.
+   **No volver a ejecutar el script**.
+5. Una conexión nueva confirmó plan, viaje e importación CANCELLED,
+   208 líneas canceladas, 15.457 unidades liberadas, outbox DEAD_LETTER,
+   cero importaciones activas del CD 41 y cero reservas activas en esas
+   líneas. La disponibilidad generada de esas 208 líneas suma 16.750.
+   El evento de auditoría es business_event_id 9, INCIDENT_RETIRED.
+   Falta verificar la disposición final SGM/VKM. Una planificación nueva
+   debe tomar un snapshot actualizado, sin reutilizar este viaje.
+
+El cálculo diario puede volver a superar el guard de importaciones
+activas, pero la foto de backlog vigente sigue fechada 10/12/2026 hasta
+que corra el próximo DAILY_DECAS y su publicación. Verificar la
+consolidación y la nueva fecha de negocio después de esa corrida antes
+de iniciar la nueva estrategia de despliegue.
 
 El script del canario del 07/12/2026 apunta a otras identidades y tres
 líneas; **no sirve** para este incidente.
