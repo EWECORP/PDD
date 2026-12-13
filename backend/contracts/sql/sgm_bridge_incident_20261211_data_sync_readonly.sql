@@ -53,7 +53,8 @@ FROM [DIARCOP001].[DiarcoP].[dbo].[T058_ARTICULOS_TRANSF_PEND] AS p
 WHERE p.U_ID_SINCRO = 10412599;
 
 SELECT v.INIId, v.INIIdSincro, v.INIArtId, v.INIDepId, v.INIEntId,
-       v.INIUxB, v.INICnt1, v.INICnt1Pre, v.INICnt1Rem, v.INIEst
+       v.INIUxB, v.INICnt1, v.INICnt1Pre, v.INICnt1Rem, v.INIEst,
+       v.INIFecReg, v.INIFecEst, v.INIUsuReg
 FROM repl.V_VALKIMIA_ESTADO_TRANFERENCIAS AS v
 WHERE v.INIId = 167558132 OR v.INIIdSincro = 10412599;
 
@@ -64,6 +65,7 @@ SELECT p.U_ID_SINCRO, p.C_ARTICULO, p.C_SUCU_ORIG, p.C_SUCU_DEST,
        p.Q_BULTOS, p.Q_FACTOR, p.C_USUARIO, p.C_TERMINAL,
        p.M_ENVIADO, p.F_ALTA,
        v.INIId AS vk_ini_id, v.INIEst AS vk_status,
+       v.INIFecEst AS vk_status_at, v.INIUsuReg AS vk_user,
        v.INICnt1Pre AS vk_prepared, v.INICnt1Rem AS vk_remitted
 FROM [DIARCOP001].[DiarcoP].[dbo].[T058_ARTICULOS_TRANSF_PEND] AS p
 LEFT JOIN repl.V_VALKIMIA_ESTADO_TRANFERENCIAS AS v
@@ -73,6 +75,16 @@ WHERE p.C_SUCU_ORIG = 41
   AND p.F_ALTA >= '20261211'
   AND p.F_ALTA < '20261212'
 ORDER BY p.F_ALTA, p.U_ID_SINCRO, v.INIId;
+
+-- El segundo staging (articulo 33908) recibio SGM_RC_98. Esta consulta
+-- verifica que no haya quedado una T058 creada por su terminal.
+SELECT p.U_ID_SINCRO, p.C_ARTICULO, p.C_SUCU_ORIG, p.C_SUCU_DEST,
+       p.C_USUARIO, p.C_TERMINAL, p.M_ENVIADO, p.F_ALTA
+FROM [DIARCOP001].[DiarcoP].[dbo].[T058_ARTICULOS_TRANSF_PEND] AS p
+WHERE p.C_TERMINAL = 'PFED8949D6'
+  AND p.F_ALTA >= '20261211'
+  AND p.F_ALTA < '20261212'
+ORDER BY p.U_ID_SINCRO;
 
 -- Busca otras altas tecnicas CONNEXA del mismo dia. Si aparecen, revisar
 -- sus identidades antes de afirmar que solo una fila alcanzo SGM/VKM.

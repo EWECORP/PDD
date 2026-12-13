@@ -1,9 +1,9 @@
 # Incidente del puente PDD PROD del 11/12/2026
 
 Estado de la revisión: **descarte de CONNEXA preparado y simulado; no aplicado**.
-La eliminación/desestimación de registros VKM es manual y todavía no se
-verificó desde esta estación. data-sync no respondió desde esta red; el
-diagnóstico remoto debe ejecutarse desde SSMS o el servidor DMZ.
+La eliminación/desestimación en VKM es manual y todavía no se confirmó.
+La conectividad con data-sync se restableció y se ejecutó el diagnóstico
+remoto de solo lectura desde esta estación.
 
 ## Identidades y estado observado el 13/12/2026
 
@@ -35,14 +35,36 @@ entrado en VKM: el SP nativo SGM selecciona por artículo y puede arrastrar
 otras T058 preexistentes. Conservar la evidencia SGM/VKM antes de eliminar
 filas remotas.
 
+## Conciliación remota del 13/12/2026
+
+- Ledger PROD a PROD: dos filas. La línea del artículo 43015 está en
+  VK_OK, staging 6, SGM 10412599, VKM 167558132, ambos estados staging
+  PROCESADO. La línea fed8949d-6f87-4b3a-b608-cc3aab844048 del artículo
+  33908 está en UNKNOWN, staging 7, sin IDs remotos: el SP de SGM devolvió
+  RC 98, indicando que otra terminal modificó datos de la sucursal 41.
+- La T058 de SGM 10412599 tiene usuario CONNEXA, terminal P92DF8399C,
+  artículo 43015, destino 10, 2 bultos por factor 6 y M_ENVIADO='S'.
+  La consulta por la terminal PFED8949D6 del segundo staging no encontró
+  T058 del 11/12.
+- La vista VKM muestra INIId 167558132, INIIdSincro 10412599, estado
+  ACO, cantidad 12, preparado 0 y remitido 0. INIFecEst es
+  11/12/2026 10:16:19 e INIUsuReg es CONNEXA. **La fila aún existe
+  en VKM al momento de la consulta**.
+- Se vieron otras 19 T058 del artículo 43015, con usuario sbasconcel,
+  terminal COMP137 y destinos distintos del 10. Sus filas VKM tienen
+  INIFecEst 11/12/2026 00:00:00 e INIUsuReg sbasconcel. El SP nativo
+  consultado para esta ruta fija INIFecEst con GETDATE(); esas fechas y
+  usuarios no las atribuyen a la llamada PDD de las 10:16. No incluir
+  esas 19 filas en el descarte manual del incidente.
+
 ## Secuencia para cerrar el incidente
 
 1. Mantener deshabilitada la publicación del puente para este viaje y no
-   reintentar execute=true ni reconcile_only=true. Ejecutar el
+   reintentar execute=true ni reconcile_only=true. Repetir el
    [diagnóstico data-sync de solo lectura](../backend/contracts/sql/sgm_bridge_incident_20261211_data_sync_readonly.sql)
-   en data-sync PROD. Verificar todas las filas del ledger, estados
-   ambiguos, identidades SGM/VKM y otras T058 del artículo 43015 que
-   pudieron ser seleccionadas por la llamada nativa.
+   en data-sync PROD antes de cualquier cambio remoto o aplicación.
+   Comparar con la conciliación anterior y detenerse si aparece otra
+   identidad o cambian las cantidades preparadas/remitidas.
 2. Operaciones confirma que las filas VKM correspondientes no tuvieron
    preparación ni remito y realiza la eliminación/desestimación manual
    prevista. Documentar qué INIId se trató. Revisar la fila SGM
