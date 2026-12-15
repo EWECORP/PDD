@@ -18,11 +18,13 @@ El responsable operativo cerrará o desestimará los registros previos de la
 sucursal en SGM/VKM antes de activar CONNEXA. Registrar por artículo,
 `U_ID_SINCRO` e `INIId` qué saldo se completó, canceló o se encuentra
 remitido. Una fila `M_ENVIADO='S'` en T058 significa enviada a VKM, no
-necesariamente deuda abierta. Una fila VKM `REM` puede conservar saldo sin
-remitir; no se debe borrar un remito real para volver a planificarlo.
+necesariamente deuda abierta. `REM` (remitida) y `ETR` (descartada por VKM)
+son terminales aunque los contadores no sumen exactamente la cantidad
+solicitada. No se debe borrar un remito real para volver a planificarlo.
 Conservar respaldo y auditoría de los registros históricos. El puente exige
-cero T058 con `M_ENVIADO='N'` y cero deuda VKM legacy sin remitir (`ACO`,
-`PRE` o `REM`) en la sucursal antes de publicar.
+cero T058 con `M_ENVIADO='N'` y cero necesidades legacy VKM en `ACO` o `PRE`
+con cantidad pendiente positiva en la sucursal antes de publicar. Un estado
+VKM desconocido también detiene el corte hasta aclarar su significado.
 
 ## Secuencia por sucursal
 
@@ -56,7 +58,7 @@ cero T058 con `M_ENVIADO='N'` y cero deuda VKM legacy sin remitir (`ACO`,
    todas las líneas, cantidades, proveedor, sucursal e incidencias. Ejecutar
    `execute=true` solo con el viaje completo y los controles operativos
    satisfechos. El marcador esperado en la corrida es
-   `branch-plan-code-20261215-r8`.
+   `branch-plan-code-20261215-r9`.
 7. Conciliar el viaje completo: cada línea debe tener los identificadores
    SGM y VKM, el ledger DMZ debe estar confirmado y el viaje debe figurar
    `PUBLISHED`. Una corrida fallida o un ledger `UNKNOWN` exige diagnóstico

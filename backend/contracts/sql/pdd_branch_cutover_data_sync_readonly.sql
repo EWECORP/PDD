@@ -19,16 +19,21 @@ SELECT v.INIEntId AS sucursal, v.INIEst AS estado,
        SUM(v.INICnt1) AS unidades_originales,
        SUM(ISNULL(v.INICnt1Pre, 0)) AS unidades_preparadas,
        SUM(ISNULL(v.INICnt1Rem, 0)) AS unidades_remitidas,
-       SUM(CASE WHEN v.INICnt1 > ISNULL(v.INICnt1Rem, 0)
+       SUM(CASE WHEN v.INIEst IN ('ACO','PRE')
+                     AND v.INICnt1 > ISNULL(v.INICnt1Rem, 0)
+                THEN 1 ELSE 0 END) AS filas_activas_pendientes,
+       SUM(CASE WHEN v.INIEst IN ('ACO','PRE')
+                     AND v.INICnt1 > ISNULL(v.INICnt1Rem, 0)
                 THEN v.INICnt1 - ISNULL(v.INICnt1Rem, 0) ELSE 0 END)
-           AS unidades_sin_remitir
+           AS unidades_activas_pendientes
 FROM [DIARCO-VKMSQL\SQL2008R2].[VALKIMIA].[dbo].[IntNecIN] AS v
 WHERE v.INIDepId = 41 AND v.INIEntId IN (5, 38)
-  AND v.INIEst IN ('ACO','PRE','REM')
 GROUP BY v.INIEntId, v.INIEst, RTRIM(ISNULL(v.INIUsuReg, ''))
 ORDER BY v.INIEntId, v.INIEst, usuario_origen;
 
 -- Las dos consultas siguientes deben devolver cero filas antes del corte.
+-- REM y ETR son terminales: se muestran arriba para auditoria, pero no bloquean.
+-- Un estado no reconocido bloquea el corte aunque su cantidad sea cero.
 SELECT TOP (50) p.C_SUCU_DEST AS sucursal, p.U_ID_SINCRO,
        p.C_ARTICULO, p.Q_BULTOS, p.Q_FACTOR, p.F_ALTA
 FROM [DIARCOP001].[DiarcoP].[dbo].[T058_ARTICULOS_TRANSF_PEND] AS p
@@ -41,7 +46,11 @@ SELECT TOP (50) v.INIEntId AS sucursal, v.INIId,
        v.INICnt1Pre, v.INICnt1Rem, v.INIUsuReg
 FROM [DIARCO-VKMSQL\SQL2008R2].[VALKIMIA].[dbo].[IntNecIN] AS v
 WHERE v.INIDepId = 41 AND v.INIEntId IN (5, 38)
-  AND v.INIEst IN ('ACO','PRE','REM')
-  AND v.INICnt1 > ISNULL(v.INICnt1Rem, 0)
+  AND (
+        (v.INIEst IN ('ACO','PRE')
+         AND v.INICnt1 > ISNULL(v.INICnt1Rem, 0))
+        OR v.INIEst IS NULL
+        OR v.INIEst NOT IN ('ACO','PRE','REM','ETR')
+      )
   AND RTRIM(ISNULL(v.INIUsuReg, '')) <> 'CONNEXA'
 ORDER BY v.INIEntId, v.INIId;

@@ -13,22 +13,27 @@ los valores siguientes son una foto, no un certificado de corte.
 | Backlog PROD, fecha de negocio | 14/12 | 14/12 |
 | Líneas PDD / unidades disponibles | 233 / 15.447 | 309 / 15.696 |
 | Líneas PDD `INCOMPLETE` | 4 | 5 |
-| T058 enviadas a VKM, segunda lectura | 45 / 5.930 unidades | 74 / 10.896 unidades |
+| T058 enviadas a VKM, lectura previa | 45 / 5.930 unidades | 74 / 10.896 unidades |
 | T058 `M_ENVIADO='N'` | 0 | 0 |
-| VKM `ACO` abierta, fuente `IntNecIN` | 45 / 5.930 unidades | 74 / 10.896 unidades |
-| VKM `REM` con saldo sin remitir | 16 / 3.054 unidades | 9 / 2.957 unidades |
-| VKM `PRE` con saldo sin remitir | 0 | 0 |
-| **Saldo VKM legacy que exige conciliación** | **8.984 unidades** | **13.853 unidades** |
+| VKM `ACO` con cantidad pendiente positiva, lectura posterior | 45 / 5.930 unidades | 75 / 10.908 unidades |
+| VKM `ACO` con cantidad cero, no bloquean | 369 | 309 |
+| VKM `PRE` con cantidad pendiente positiva | 0 | 0 |
+| VKM `REM` terminal, filas históricas | 281 | 274 |
+| VKM `ETR` terminal | 0 | 0 |
+| **Cantidad activa VKM que exige conciliación** | **5.930 unidades** | **10.908 unidades** |
 
-Entre dos consultas de esta revisión, T058/VKM pasó de 44 a 45 filas en
-la sucursal 5 y de 72 a 74 en la 38. La cantidad ACO aumentó 648 y 653
-unidades respectivamente. Esto demuestra que aún hubo altas legacy
-concurrentes; el corte de altas SGM todavía no puede darse por probado.
+Entre las consultas de esta revisión hubo altas legacy concurrentes; el corte
+de altas SGM todavía no puede darse por probado. Las filas de T058 y VKM de
+la tabla proceden de lecturas sucesivas y no deben compararse como una misma
+foto transaccional.
 
-Las filas `REM` pueden contener unidades realmente remitidas y saldo
-pendiente. Resolver el saldo con Operaciones/VKM por `INIId` y
-`U_ID_SINCRO`; conservar la trazabilidad de lo ya remitido. No borrar
-histórico de T058 o remitos como sustituto de la conciliación.
+Corrección de semántica operativa confirmada: `REM` es remitido y terminal;
+`ETR` es descartado por VKM y terminal. Una diferencia aritmética entre
+`INICnt1` e `INICnt1Rem` en `REM` no constituye deuda activa ni bloquea el
+piloto. `ACO` es pendiente y `PRE` está en preparación; solo bloquean si
+tienen cantidad pendiente positiva. En VKM hay además numerosas filas `ACO`
+con cantidad cero. Un estado desconocido requiere revisión antes de activar.
+Conservar la trazabilidad de los remitos y descartes; no borrar histórico.
 
 En CONNEXA PROD no hay importaciones activas CD 41 ni planes con líneas
 de 5/38. `PDD_OPERATIONAL_DAILY_MASTER_PROD` terminó correctamente para
@@ -50,14 +55,21 @@ antes de cualquier alta. Los SP de publicación y retorno en `data-sync`
 siguen instalados y ejecutables para el login de consulta; los linked
 servers SGM y VKM tienen acceso de datos y RPC saliente habilitados.
 
-La versión local `branch-plan-code-20261215-r8` añade al preflight la deuda
-`PRE` y consulta la fuente `IntNecIN` mediante el linked server, para no
-depender de una vista que puede omitir deuda histórica. Pasó los tests
-locales. **Falta copiar**
+La versión local `branch-plan-code-20261215-r9` consulta la fuente directa
+`IntNecIN` mediante el linked server. Bloquea `ACO`/`PRE` con cantidad
+pendiente positiva y estados no reconocidos; `REM`/`ETR` son informativos.
+Pasó los tests locales. **Falta copiar**
 `backend/pdd_backend/jobs/sgm_bridge.py` actualizado al worker DMZ y
-confirmar el marcador `r8` con otra vista previa antes de `execute=true`.
+confirmar el marcador `r9` con otra vista previa antes de `execute=true`.
 El [SQL de corte](../backend/contracts/sql/pdd_branch_cutover_data_sync_readonly.sql)
-también quedó actualizado para usar `IntNecIN` y `ACO/PRE/REM`.
+también quedó actualizado con esa regla. Copiar asimismo
+`backend/pdd_backend/flows/sgm_bridge.py`, cuyo mensaje de incidencia cambió.
+El [comparador SGM/VKM](../backend/contracts/sql/pdd_pilot_branch_compare_data_sync_readonly.sql)
+ahora separa los estados VKM: T058 enviada (`M_ENVIADO='S'`) no equivale a
+necesidad `ACO` todavía pendiente.
+La vista previa solo confirma la versión del código: los controles remotos
+de corte se ejecutan en `execute=true`. Antes de publicar, correr el SQL de
+corte en `data-sync` con los permisos de la cuenta técnica del worker.
 
 Hay una fila `UNKNOWN` antigua en el ledger PROD, asociada a la importación
 `08c92e48-1ef6-4a49-b9e5-4718ceefc18f` del incidente de sucursal 10.
@@ -69,8 +81,9 @@ reintentarla automáticamente.
 1. Seleccionar **una sucursal** para empezar. Bloquear altas nuevas en SGM
    solo para esa sucursal y probar el bloqueo con un usuario comprador.
    Registrar hora y ticket. Mantener consultas y operaciones históricas.
-2. Conciliar sus ACO, PRE y REM con saldo. Repetir el SQL de corte hasta
-   obtener cero T058 `N` y cero deuda legacy sin remitir. Registrar el
+2. Conciliar sus `ACO`/`PRE` con cantidad pendiente positiva. `REM` y `ETR`
+   no bloquean. Repetir el SQL de corte hasta obtener cero T058 `N`, cero
+   necesidades activas con cantidad pendiente y cero estados desconocidos. Registrar el
    resultado y su hora **después** del bloqueo SGM. Repetir la comprobación
    justo antes del primer envío: los saldos cambiaron durante esta revisión.
 3. Actualizar o validar el cálculo PDD tras el corte y comparar deuda por
@@ -83,7 +96,7 @@ reintentarla automáticamente.
    aprobar y publicar, y que el publicador API/outbox alternativo no envía
    las mismas importaciones.
 5. Confirmar en el DMZ `.env.sgm-bridge-prod`, permisos de lectura sobre
-   rollout, preflight SQL/SGM, versión `r8`, y todos los gates de escritura.
+   rollout, preflight SQL/SGM, versión `r9`, y todos los gates de escritura.
    `PDD_BRIDGE_SGM_ENTRY_DISABLED` debe seguir `false` si el corte SGM es
    solo por sucursal; el procedimiento manual de colisiones por artículo
    debe estar realmente disponible antes de activar el gate alternativo.

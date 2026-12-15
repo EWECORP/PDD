@@ -22,7 +22,7 @@ from sqlalchemy import URL, Engine, bindparam, create_engine, text
 
 
 BRIDGE_STATE = "PDD_BRIDGE"
-BRIDGE_ROUTE_VERSION = "branch-plan-code-20261215-r8"
+BRIDGE_ROUTE_VERSION = "branch-plan-code-20261215-r9"
 VK_SOURCE = r"[DIARCO-VKMSQL\SQL2008R2].[VALKIMIA].[dbo].[IntNecIN]"
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 LINKED_SERVER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
@@ -821,7 +821,7 @@ def assert_no_pending_article(engine: Engine, line: BridgeLine) -> None:
 def find_open_vk_conflicts(
     engine: Engine, lines: tuple[BridgeLine, ...] | list[BridgeLine],
 ) -> set[tuple[int, int]]:
-    """Detecta deuda VKM abierta para el mismo destino/articulo del paquete."""
+    """Detecta necesidades VKM activas para el mismo destino/articulo."""
     if not lines:
         return set()
     branches = sorted({line.sucursal for line in lines})
@@ -832,8 +832,12 @@ def find_open_vk_conflicts(
         WHERE INIDepId = 41
           AND INIEntId IN :branches
           AND INIArtId IN :articles
-          AND INIEst IN ('ACO','PRE','REM')
-          AND INICnt1 > ISNULL(INICnt1Rem, 0)
+          AND (
+                (INIEst IN ('ACO','PRE')
+                 AND INICnt1 > ISNULL(INICnt1Rem, 0))
+                OR INIEst IS NULL
+                OR INIEst NOT IN ('ACO','PRE','REM','ETR')
+              )
     """).bindparams(
         bindparam("branches", expanding=True),
         bindparam("articles", expanding=True),
@@ -868,8 +872,12 @@ def assert_legacy_branches_clean(
         FROM {VK_SOURCE}
         WHERE INIDepId = 41
           AND INIEntId IN :branches
-          AND INIEst IN ('ACO','PRE','REM')
-          AND INICnt1 > ISNULL(INICnt1Rem, 0)
+          AND (
+                (INIEst IN ('ACO','PRE')
+                 AND INICnt1 > ISNULL(INICnt1Rem, 0))
+                OR INIEst IS NULL
+                OR INIEst NOT IN ('ACO','PRE','REM','ETR')
+              )
           AND RTRIM(ISNULL(INIUsuReg, '')) <> 'CONNEXA'
         ORDER BY INIId
     """).bindparams(bindparam("branches", expanding=True))
@@ -887,7 +895,7 @@ def assert_legacy_branches_clean(
         )
     if vk_row is not None:
         raise RuntimeError(
-            f"VKM conserva transferencia legacy abierta en sucursal "
+            f"VKM conserva transferencia legacy activa o con estado no reconocido en sucursal "
             f"{vk_row['sucursal']}: {vk_row['ini_id']}"
         )
 

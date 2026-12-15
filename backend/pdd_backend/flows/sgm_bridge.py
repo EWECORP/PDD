@@ -318,7 +318,7 @@ def pdd_sgm_bridge_flow(
                     remote_issues.append({
                         "line_uuid": str(line.line_uuid),
                         "reason": (
-                            "VKM ya tiene cantidad sin remitir para "
+                            "VKM ya tiene una necesidad activa o con estado no reconocido para "
                             f"sucursal {line.sucursal}, articulo {line.articulo}"
                         ),
                     })
