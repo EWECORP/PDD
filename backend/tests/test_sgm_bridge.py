@@ -141,6 +141,9 @@ class BridgeContractTests(TestCase):
             sgm_bridge.find_open_vk_conflicts(engine, [_line()]),
             {(12, 62047)},
         )
+        vk_sql = str(engine.connect.return_value.__enter__.return_value.execute.call_args.args[0])
+        self.assertIn("('ACO','PRE','REM')", vk_sql)
+        self.assertIn(sgm_bridge.VK_SOURCE, vk_sql)
         self.assertEqual(sgm_bridge.find_open_vk_conflicts(engine, []), set())
 
     def test_legacy_branch_preflight_rejects_open_vk_debt(self) -> None:
@@ -158,6 +161,9 @@ class BridgeContractTests(TestCase):
         }):
             with self.assertRaisesRegex(RuntimeError, "VKM conserva"):
                 sgm_bridge.assert_legacy_branches_clean(engine, (38,))
+        vk_sql = str(connection.execute.call_args_list[1].args[0])
+        self.assertIn("('ACO','PRE','REM')", vk_sql)
+        self.assertIn(sgm_bridge.VK_SOURCE, vk_sql)
 
     def test_remote_call_sets_query_timeout_on_driver_connection(self) -> None:
         class CursorWithoutTimeout:
@@ -594,7 +600,7 @@ class BridgeContractTests(TestCase):
                           return_value=SimpleNamespace(info=lambda *a, **k: None)):
             result = flow_module.pdd_sgm_bridge_flow.fn(adapter_code="VALKIMIA")
         self.assertEqual(result["mode"], "PREVIEW")
-        self.assertEqual(result["route_version"], "branch-plan-code-20261213-r7")
+        self.assertEqual(result["route_version"], "branch-plan-code-20261215-r8")
         self.assertEqual(result["selected"], 1)
         self.assertEqual(result["lines"][0]["sgm_user"], "CONNEXA")
         self.assertEqual(result["lines"][0]["sgm_terminal"], _line().terminal)

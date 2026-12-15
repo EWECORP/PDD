@@ -21,8 +21,8 @@ remitido. Una fila `M_ENVIADO='S'` en T058 significa enviada a VKM, no
 necesariamente deuda abierta. Una fila VKM `REM` puede conservar saldo sin
 remitir; no se debe borrar un remito real para volver a planificarlo.
 Conservar respaldo y auditoría de los registros históricos. El puente exige
-cero T058 con `M_ENVIADO='N'` y cero deuda VKM legacy sin remitir (`ACO` o
-`REM`) en la sucursal antes de publicar.
+cero T058 con `M_ENVIADO='N'` y cero deuda VKM legacy sin remitir (`ACO`,
+`PRE` o `REM`) en la sucursal antes de publicar.
 
 ## Secuencia por sucursal
 
@@ -56,7 +56,7 @@ cero T058 con `M_ENVIADO='N'` y cero deuda VKM legacy sin remitir (`ACO` o
    todas las líneas, cantidades, proveedor, sucursal e incidencias. Ejecutar
    `execute=true` solo con el viaje completo y los controles operativos
    satisfechos. El marcador esperado en la corrida es
-   `branch-plan-code-20261213-r7`.
+   `branch-plan-code-20261215-r8`.
 7. Conciliar el viaje completo: cada línea debe tener los identificadores
    SGM y VKM, el ledger DMZ debe estar confirmado y el viaje debe figurar
    `PUBLISHED`. Una corrida fallida o un ledger `UNKNOWN` exige diagnóstico

@@ -22,7 +22,8 @@ from sqlalchemy import URL, Engine, bindparam, create_engine, text
 
 
 BRIDGE_STATE = "PDD_BRIDGE"
-BRIDGE_ROUTE_VERSION = "branch-plan-code-20261213-r7"
+BRIDGE_ROUTE_VERSION = "branch-plan-code-20261215-r8"
+VK_SOURCE = r"[DIARCO-VKMSQL\SQL2008R2].[VALKIMIA].[dbo].[IntNecIN]"
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 LINKED_SERVER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 PLAN_CODE_RE = re.compile(r"^PD-\d{4}-\d{2}-\d{2}-\d+$")
@@ -825,13 +826,13 @@ def find_open_vk_conflicts(
         return set()
     branches = sorted({line.sucursal for line in lines})
     articles = sorted({line.articulo for line in lines})
-    query = text("""
+    query = text(f"""
         SELECT DISTINCT INIEntId AS sucursal, INIArtId AS articulo
-        FROM repl.V_VALKIMIA_ESTADO_TRANFERENCIAS
+        FROM {VK_SOURCE}
         WHERE INIDepId = 41
           AND INIEntId IN :branches
           AND INIArtId IN :articles
-          AND INIEst IN ('ACO','REM')
+          AND INIEst IN ('ACO','PRE','REM')
           AND INICnt1 > ISNULL(INICnt1Rem, 0)
     """).bindparams(
         bindparam("branches", expanding=True),
@@ -862,12 +863,12 @@ def assert_legacy_branches_clean(
           AND M_ENVIADO = 'N'
         ORDER BY U_ID_SINCRO
     """).bindparams(bindparam("branches", expanding=True))
-    open_vk = text("""
+    open_vk = text(f"""
         SELECT TOP (1) INIEntId AS sucursal, INIId AS ini_id
-        FROM repl.V_VALKIMIA_ESTADO_TRANFERENCIAS
+        FROM {VK_SOURCE}
         WHERE INIDepId = 41
           AND INIEntId IN :branches
-          AND INIEst IN ('ACO','REM')
+          AND INIEst IN ('ACO','PRE','REM')
           AND INICnt1 > ISNULL(INICnt1Rem, 0)
           AND RTRIM(ISNULL(INIUsuReg, '')) <> 'CONNEXA'
         ORDER BY INIId

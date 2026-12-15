@@ -22,9 +22,9 @@ SELECT v.INIEntId AS sucursal, v.INIEst AS estado,
        SUM(CASE WHEN v.INICnt1 > ISNULL(v.INICnt1Rem, 0)
                 THEN v.INICnt1 - ISNULL(v.INICnt1Rem, 0) ELSE 0 END)
            AS unidades_sin_remitir
-FROM repl.V_VALKIMIA_ESTADO_TRANFERENCIAS AS v
+FROM [DIARCO-VKMSQL\SQL2008R2].[VALKIMIA].[dbo].[IntNecIN] AS v
 WHERE v.INIDepId = 41 AND v.INIEntId IN (5, 38)
-  AND v.INIEst IN ('ACO','REM')
+  AND v.INIEst IN ('ACO','PRE','REM')
 GROUP BY v.INIEntId, v.INIEst, RTRIM(ISNULL(v.INIUsuReg, ''))
 ORDER BY v.INIEntId, v.INIEst, usuario_origen;
 
@@ -39,9 +39,9 @@ ORDER BY p.C_SUCU_DEST, p.U_ID_SINCRO;
 SELECT TOP (50) v.INIEntId AS sucursal, v.INIId,
        v.INIIdSincro, v.INIArtId, v.INIEst, v.INICnt1,
        v.INICnt1Pre, v.INICnt1Rem, v.INIUsuReg
-FROM repl.V_VALKIMIA_ESTADO_TRANFERENCIAS AS v
+FROM [DIARCO-VKMSQL\SQL2008R2].[VALKIMIA].[dbo].[IntNecIN] AS v
 WHERE v.INIDepId = 41 AND v.INIEntId IN (5, 38)
-  AND v.INIEst IN ('ACO','REM')
+  AND v.INIEst IN ('ACO','PRE','REM')
   AND v.INICnt1 > ISNULL(v.INICnt1Rem, 0)
   AND RTRIM(ISNULL(v.INIUsuReg, '')) <> 'CONNEXA'
 ORDER BY v.INIEntId, v.INIId;
