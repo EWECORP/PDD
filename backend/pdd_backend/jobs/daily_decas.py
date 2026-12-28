@@ -725,10 +725,13 @@ def _read_inventory_parameters(
                   ON s.code = x.sucursal
                 LEFT JOIN inventory.inv_product_site AS ps
                   ON ps.product_id=p.id AND ps.site_id=s.id
+                 AND ps.active IS TRUE
                 LEFT JOIN inventory.inv_product_site_replenishment AS r
                   ON r.product_site_id=ps.id
+                 AND r.active IS TRUE
                 LEFT JOIN inventory.inv_planning_parameters_v AS q
-                  ON q.product_id = p.id AND q.site_id = s.id
+                  ON q.product_site_id = ps.id
+                 AND q.replenishment_id = r.id
                 ORDER BY x.sucursal::integer, x.codigo_articulo::bigint
                 """
             ),

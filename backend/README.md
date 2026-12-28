@@ -211,6 +211,12 @@ para el procedimiento de operación, alertas y corrección.
 
 El paquete 0.20.9 incorpora `tools/deploy_backend.sh`, que permite repetir el
 despliegue en TEST y PROD con fases `stage`, `promote`, `deploy` y `status`.
+La versión 0.20.16 filtra `inv_product_site.active=true` y
+`inv_product_site_replenishment.active=true` al leer parámetros del diario;
+vincula además la vista de planificación al mismo par de IDs. Los pares sin
+vínculo activo se informan como incompletos y usan la política de exclusión
+vigente. `tools/build_backend_release.py` genera el ZIP y SHA256 sin archivos
+`.env` locales.
 Ver los comandos específicos de cada servidor en el procedimiento citado.
 Desde 0.20.10, el preflight escribe todos los pares incompletos en logs por
 lotes y no oculta un bloqueo de Inventory si Prefect rechaza el artefacto o el
