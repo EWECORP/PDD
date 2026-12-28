@@ -4,10 +4,11 @@ Artefactos locales:
 
 - `pdd-backend-0.20.16.zip`
 - `pdd-backend-0.20.16.zip.sha256`
-- SHA256: `dd9b1cb032bb8857b0a409cb06b9eeb7a9f2f5e12cbd0ef2b70364bfc2ce4ba3`
+- SHA256: `dba5f92df354eef2fceff3b843e471264e4de16351564e209bf993832c5e92a7`
 
 El ZIP contiene el backend, contratos, tests y herramientas. No contiene
-archivos `.env` con credenciales. El procedimiento instalado
+archivos `.env` con credenciales. El empaquetador convierte los scripts `.sh`
+a finales de línea Unix. El procedimiento instalado
 `tools/deploy_backend.sh` valida checksum, versión, suite pytest, SQL y
 contrato operativo en `stage`; conserva un backup del backend anterior en
 `promote` y publica los dos deployments de cada ambiente en `deploy`.
@@ -58,3 +59,28 @@ despliegue: el scope y los datos de Inventory pueden haber cambiado.
 El script de despliegue no lanza corridas de negocio. La verificación posterior
 del master PROD debe revisar el resumen `excluded_inventory_pairs`, la deuda
 publicada y el estado del backlog.
+
+## Resultado del despliegue del 28/12/2026
+
+- TEST: `STAGED_OK`, `PROMOTED_OK` y `DEPLOYED_OK` con 0.20.16. Respaldo:
+  `/srv/PDD/backend.prev-20261228-113323`. Worker activo y ambos deployments
+  inspeccionados. El precheck manual `282adad4-1cd3-4658-950c-af3e53d6c9a0`
+  terminó `READY`, con 36.240/36.240 pares cubiertos y cero faltantes.
+- El master TEST `328f8c17-7fba-494e-8ba5-6e1a562945d6` terminó `Completed`
+  con `NO_NEW_CLOSED_DATE`: la fecha 27/12 ya estaba procesada. No recalculó
+  `DAILY_DECAS` con la versión nueva. El precheck ejecuta el lector corregido.
+- PROD: el mismo ZIP pasó SHA256 y produjo `STAGED_OK`, `PROMOTED_OK` y
+  `DEPLOYED_OK`. Respaldo:
+  `/srv/PDD/backend.prev-20261228-114531`. Worker activo y ambos deployments
+  inspeccionados. El precheck manual `afc855bf-072f-450d-953e-1debee223b47`
+  terminó `WARNING_CONTINUE`: 36.237/36.240 cubiertos, tres
+  `PRODUCT_SITE_MISSING`, límite 1000 y cero necesidades dirigidas afectadas.
+- El master PROD conserva el schedule activo `0 21 * * *` en
+  `America/Argentina/Buenos_Aires`, cola `pdd`. Una consulta `READ ONLY` tras
+  el despliegue mostró backlog del 21/12 con 11.645 líneas y última corrida
+  `DAILY_DECAS`/`PUBLISH` exitosa del 21/12.
+- La revisión automática rechazó lanzar manualmente el master PROD porque
+  puede modificar cálculos y backlog y el pedido autorizaba el despliegue.
+  No se ejecutó esa corrida. El próximo schedule será la primera verificación
+  del cálculo completo con 0.20.16, salvo autorización explícita para
+  adelantarlo.

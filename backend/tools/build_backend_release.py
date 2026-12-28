@@ -70,7 +70,10 @@ def main() -> None:
             info = ZipInfo(relative, date_time=(1980, 1, 1, 0, 0, 0))
             info.compress_type = ZIP_DEFLATED
             info.external_attr = (0o100755 if path.suffix == ".sh" else 0o100644) << 16
-            archive.writestr(info, path.read_bytes())
+            payload = path.read_bytes()
+            if path.suffix == ".sh":
+                payload = payload.replace(b"\r\n", b"\n")
+            archive.writestr(info, payload)
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
     checksum = output.with_suffix(output.suffix + ".sha256")
     checksum.write_text(f"{digest}  {output.name}\n", encoding="ascii", newline="\n")
